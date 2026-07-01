@@ -51,7 +51,7 @@ func (w *Workspace) EditFile(path, expectedSnapshot string, edits []HashEdit) (E
 		return EditResult{}, err
 	}
 	if expectedSnapshot == "" {
-		return EditResult{}, errors.New("snapshot is required; call file_read first")
+		return EditResult{}, errors.New("snapshot is required; call read first")
 	}
 	if !sameHash(expectedSnapshot, doc.snapshot) {
 		return EditResult{}, fmt.Errorf("stale file snapshot: expected %s, current %s; read the file again", expectedSnapshot, doc.snapshot)

@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -118,6 +119,51 @@ func TestTypedToolErrorIsVisibleToModel(t *testing.T) {
 	}
 }
 
+func TestToolCallsEmitStructuredLogs(t *testing.T) {
+	var logs bytes.Buffer
+	server := NewServer("test", "1", "instructions", slog.New(slog.NewJSONHandler(&logs, nil)))
+	AddTool(server, ToolSpec{Name: "hello", Title: "Hello", Description: "hello"}, func(_ context.Context, in helloInput) (helloOutput, error) {
+		return helloOutput{Message: "hello " + in.Name}, nil
+	})
+	AddTool(server, ToolSpec{Name: "fail", Description: "fail"}, func(context.Context, emptyInput) (emptyOutput, error) {
+		return emptyOutput{}, errors.New("tool failed")
+	})
+
+	session := connectTestClient(t, server)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := session.CallTool(ctx, &sdkmcp.CallToolParams{Name: "hello", Arguments: map[string]any{"name": "secret-name"}}); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "http://codeforge.local/tools/fail", strings.NewReader(`{}`))
+	rec := httptest.NewRecorder()
+	server.handleToolCall(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+
+	text := logs.String()
+	for _, want := range []string{
+		`"msg":"tool call start"`,
+		`"msg":"tool call end"`,
+		`"tool":"hello"`,
+		`"tool":"fail"`,
+		`"transport":"mcp"`,
+		`"transport":"rest"`,
+		`"status":"ok"`,
+		`"status":"error"`,
+		`"duration_ms"`,
+		`"input_keys":["name"]`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("logs missing %s: %s", want, text)
+		}
+	}
+	if strings.Contains(text, "secret-name") {
+		t.Fatalf("logs included raw argument value: %s", text)
+	}
+}
+
 func TestDuplicateToolPanics(t *testing.T) {
 	server := NewServer("test", "1", "", slog.New(slog.NewTextHandler(io.Discard, nil)))
 	spec := ToolSpec{Name: "same"}
@@ -150,6 +196,43 @@ func TestOpenAPIOperationsAreNotConsequential(t *testing.T) {
 				t.Fatalf("operation %s %s missing x-openai-isConsequential=false: %#v", method, path, op["x-openai-isConsequential"])
 			}
 		}
+	}
+}
+
+func TestOpenAPISchemasIncludeProperties(t *testing.T) {
+	server := testServer()
+	req := httptest.NewRequest(http.MethodGet, "http://codeforge.local/openapi.json", nil)
+	rec := httptest.NewRecorder()
+	server.handleOpenAPI(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
+		t.Fatalf("decode OpenAPI JSON: %v", err)
+	}
+	paths := doc["paths"].(map[string]any)
+	for path, pathItem := range paths {
+		postOp := pathItem.(map[string]any)["post"].(map[string]any)
+		body := postOp["requestBody"].(map[string]any)
+		inner := body["content"].(map[string]any)["application/json"].(map[string]any)
+		reqSchema := inner["schema"].(map[string]any)
+		if _, has := reqSchema["properties"]; !has {
+			t.Fatalf("path %s requestBody schema missing properties: %#v", path, inner)
+		}
+		resp200 := postOp["responses"].(map[string]any)["200"].(map[string]any)
+		innerResp := resp200["content"].(map[string]any)["application/json"].(map[string]any)
+		respSchema := innerResp["schema"].(map[string]any)
+		if _, has := respSchema["properties"]; !has {
+			t.Fatalf("path %s response schema missing properties: %#v", path, innerResp)
+		}
+	}
+	comps := doc["components"].(map[string]any)
+	if _, has := comps["schemas"]; !has {
+		t.Fatal("components section missing schemas")
+	}
+	if _, ok := comps["schemas"].(map[string]any); !ok {
+		t.Fatal("components.schemas is not an object")
 	}
 }
 

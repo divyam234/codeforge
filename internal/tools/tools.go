@@ -1,111 +1,217 @@
 package tools
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/divyam234/codeforge-mcp/internal/lsp"
 	"github.com/divyam234/codeforge-mcp/internal/mcp"
-	"github.com/divyam234/codeforge-mcp/internal/plan"
 	proc "github.com/divyam234/codeforge-mcp/internal/process"
-	"github.com/divyam234/codeforge-mcp/internal/project"
+	"github.com/divyam234/codeforge-mcp/internal/storage"
 	"github.com/divyam234/codeforge-mcp/internal/workspace"
+	_ "modernc.org/sqlite"
 )
 
 type Registry struct {
-	Projects        *project.Manager
-	Plans           *plan.Manager
-	Processes       *proc.Manager
-	ForegroundYield time.Duration
+	Root             string
+	MaxFileBytes     int64
+	MaxSearchResults int
+	MaxTreeEntries   int
+	AllowDelete      bool
+	Store            *storage.Store
+	Processes        *proc.Manager
+	ForegroundYield  time.Duration
+
+	mu        sync.Mutex
+	todoCache map[string]*todoState
+}
+
+type todoScope struct {
+	ID   string
+	Root string
+}
+
+type todoState struct {
+	todos   []TodoPhase
+	status  string
+	created time.Time
+	updated time.Time
 }
 
 type NoInput struct{}
 
-type ProjectListInput struct {
-	ActiveOnly bool `json:"active_only,omitempty" jsonschema:"Return only the active project summary instead of the full list."`
+type CWDInput struct {
+	CWD string `json:"cwd,omitempty" jsonschema:"Working directory. Relative paths resolve from the configured workspace root; absolute paths must stay inside it."`
 }
 
-type ProjectListOutput struct {
-	WorkspaceRoot string            `json:"workspace_root"`
-	ActiveProject string            `json:"active_project,omitempty"`
-	Projects      []project.Summary `json:"projects"`
-	Count         int               `json:"count"`
+type WorkspaceInput struct {
+	CWDInput
+	Action string `json:"action,omitempty" jsonschema:"Workspace action. Currently only info is supported; defaults to info."`
 }
 
-type ProjectOutput struct {
-	Project project.Summary `json:"project"`
+type WorkspaceOutput struct {
+	WorkspaceRoot   string   `json:"workspace_root"`
+	CWD             string   `json:"cwd"`
+	CommandPolicy   string   `json:"command_policy"`
+	AllowedCommands []string `json:"allowed_commands,omitempty"`
+	StateDB         string   `json:"state_db,omitempty"`
+	DeleteEnabled   bool     `json:"delete_enabled"`
+	EditingWorkflow string   `json:"editing_workflow"`
+	CommandWorkflow string   `json:"command_workflow"`
 }
 
-type ProjectSelectInput struct {
-	ID string `json:"id" jsonschema:"Project ID returned by project_list."`
-}
-
-type PlanListOutput struct {
-	ProjectID    string         `json:"project_id"`
-	ActivePlanID string         `json:"active_plan_id,omitempty"`
-	Plans        []plan.Summary `json:"plans"`
-	Count        int            `json:"count"`
-}
-
-type PlanGetInput struct {
-	PlanID string `json:"plan_id,omitempty" jsonschema:"Plan ID. Defaults to the active plan."`
-	Select bool   `json:"select,omitempty" jsonschema:"Activate this plan before returning it."`
-}
-
-type PlanSelectInput struct {
-	PlanID string `json:"plan_id" jsonschema:"Plan ID returned by plan_list."`
-}
-
-type WorkspaceInfoOutput struct {
-	WorkspaceRoot    string           `json:"workspace_root"`
-	ActiveProject    *project.Summary `json:"active_project,omitempty"`
-	ProjectCount     int              `json:"project_count"`
-	CommandPolicy    string           `json:"command_policy"`
-	AllowedCommands  []string         `json:"allowed_commands,omitempty"`
-	DeleteEnabled    bool             `json:"delete_enabled"`
-	StateDir         string           `json:"state_dir,omitempty"`
-	PlanningWorkflow string           `json:"planning_workflow"`
-	EditingWorkflow  string           `json:"editing_workflow"`
-	CommandWorkflow  string           `json:"command_workflow"`
-}
-
-type WorkspaceTreeInput struct {
-	Path          string `json:"path,omitempty" jsonschema:"Directory relative to the active project."`
-	Depth         int    `json:"depth,omitempty" jsonschema:"Maximum recursion depth from 0 to 20."`
-	MaxEntries    int    `json:"max_entries,omitempty" jsonschema:"Maximum number of entries to return."`
+type ReadInput struct {
+	CWDInput
+	Path          string `json:"path" jsonschema:"File or directory path relative to cwd. Directories return a bounded tree."`
+	StartLine     int    `json:"start_line,omitempty" jsonschema:"First line, one-based, for file reads."`
+	EndLine       int    `json:"end_line,omitempty" jsonschema:"Last line, inclusive, for file reads."`
+	Mode          string `json:"mode,omitempty" jsonschema:"File read mode: hashline or plain. Defaults to hashline."`
+	Depth         int    `json:"depth,omitempty" jsonschema:"Directory recursion depth from 0 to 20. Defaults to 2 for directories."`
+	MaxEntries    int    `json:"max_entries,omitempty" jsonschema:"Maximum directory entries to return."`
 	IncludeHidden bool   `json:"include_hidden,omitempty" jsonschema:"Include hidden files except ignored dependency and VCS directories."`
+	Query         string `json:"query,omitempty" jsonschema:"SQLite query when reading a .db/.sqlite file."`
 }
 
-type WorkspaceTreeOutput struct {
-	ProjectID string                `json:"project_id"`
-	Entries   []workspace.TreeEntry `json:"entries"`
-	Truncated bool                  `json:"truncated"`
+type ReadOutput struct {
+	CWD       string                `json:"cwd"`
+	Path      string                `json:"path"`
+	Type      string                `json:"type"`
+	File      *workspace.ReadResult `json:"file,omitempty"`
+	Entries   []workspace.TreeEntry `json:"entries,omitempty"`
+	Content   string                `json:"content,omitempty"`
+	Tables    []string              `json:"tables,omitempty"`
+	Rows      []map[string]any      `json:"rows,omitempty"`
+	Truncated bool                  `json:"truncated,omitempty"`
 }
 
-type FileFindInput struct {
+type WriteInput struct {
+	CWDInput
+	Path             string `json:"path"`
+	Content          string `json:"content"`
+	ExpectedSnapshot string `json:"expected_snapshot,omitempty"`
+	CreateOnly       bool   `json:"create_only,omitempty"`
+}
+
+type WriteOutput struct {
+	CWD     string                `json:"cwd"`
+	Type    string                `json:"type"`
+	Result  workspace.WriteResult `json:"result,omitempty"`
+	Archive map[string]any        `json:"archive,omitempty"`
+	SQLite  map[string]any        `json:"sqlite,omitempty"`
+}
+
+type AstGrepInput struct {
+	CWDInput
+	Pattern string   `json:"pat" jsonschema:"AST pattern."`
+	Paths   []string `json:"paths" jsonschema:"Files, directories, or globs to search."`
+	Skip    int      `json:"skip,omitempty"`
+}
+
+type AstGrepOutput struct {
+	CWD    string `json:"cwd"`
+	Output string `json:"output"`
+}
+
+type AstEditOp struct {
+	Pattern string `json:"pat"`
+	Out     string `json:"out"`
+}
+
+type AstEditInput struct {
+	CWDInput
+	Ops   []AstEditOp `json:"ops"`
+	Paths []string    `json:"paths"`
+	Apply bool        `json:"apply,omitempty" jsonschema:"Apply changes. Defaults to false for preview."`
+}
+
+type AstEditOutput struct {
+	CWD     string `json:"cwd"`
+	Applied bool   `json:"applied"`
+	Output  string `json:"output"`
+}
+
+type TodoInput struct {
+	CWDInput
+	Op    string     `json:"op" jsonschema:"Todo operation: init, view, start, done, drop, rm, append, archive."`
+	List  []TodoSeed `json:"list,omitempty"`
+	Phase string     `json:"phase,omitempty"`
+	Task  string     `json:"task,omitempty"`
+	Items []string   `json:"items,omitempty"`
+}
+
+type TodoSeed struct {
+	Phase string   `json:"phase"`
+	Items []string `json:"items"`
+}
+
+type TodoPhase struct {
+	Phase string     `json:"phase"`
+	Items []TodoItem `json:"items,omitempty"`
+}
+
+type TodoItem struct {
+	Text   string `json:"text"`
+	Status string `json:"status"`
+}
+
+type TodoOutput struct {
+	Op             string      `json:"op"`
+	Status         string      `json:"status"`
+	Phases         []TodoPhase `json:"phases"`
+	CompletedTasks []string    `json:"completed_tasks,omitempty"`
+	CreatedAt      string      `json:"created_at,omitempty"`
+	UpdatedAt      string      `json:"updated_at,omitempty"`
+	AgeSeconds     int64       `json:"age_seconds,omitempty"`
+	Stale          bool        `json:"stale"`
+	Summary        string      `json:"summary"`
+}
+
+type EditInput struct {
+	CWDInput
+	Path     string               `json:"path"`
+	Snapshot string               `json:"snapshot"`
+	Edits    []workspace.HashEdit `json:"edits"`
+}
+
+type EditOutput struct {
+	CWD    string               `json:"cwd"`
+	Result workspace.EditResult `json:"result"`
+}
+
+type FindInput struct {
+	CWDInput
 	Pattern       string `json:"pattern" jsonschema:"Glob pattern such as **/*.go."`
-	Path          string `json:"path,omitempty" jsonschema:"Starting directory relative to the active project."`
+	Path          string `json:"path,omitempty" jsonschema:"Starting directory relative to cwd."`
 	IncludeHidden bool   `json:"include_hidden,omitempty"`
 	MaxResults    int    `json:"max_results,omitempty"`
 }
 
-type FileFindOutput struct {
-	ProjectID string   `json:"project_id"`
+type FindOutput struct {
+	CWD       string   `json:"cwd"`
 	Paths     []string `json:"paths"`
 	Truncated bool     `json:"truncated"`
 }
 
-type FileReadInput struct {
-	Path      string `json:"path" jsonschema:"File path relative to the active project."`
-	StartLine int    `json:"start_line,omitempty" jsonschema:"First line, one-based."`
-	EndLine   int    `json:"end_line,omitempty" jsonschema:"Last line, inclusive."`
-	Mode      string `json:"mode,omitempty" jsonschema:"Use hashline before editing; plain is for display only."`
-}
-
-type CodeSearchInput struct {
+type SearchInput struct {
+	CWDInput
 	Query         string `json:"query"`
 	Path          string `json:"path,omitempty"`
 	Glob          string `json:"glob,omitempty"`
@@ -115,419 +221,655 @@ type CodeSearchInput struct {
 	MaxResults    int    `json:"max_results,omitempty"`
 }
 
-type CodeSearchOutput struct {
-	ProjectID string                  `json:"project_id"`
+type SearchOutput struct {
+	CWD       string                  `json:"cwd"`
 	Matches   []workspace.SearchMatch `json:"matches"`
 	Truncated bool                    `json:"truncated"`
 }
 
-type FileWriteInput struct {
-	Path             string `json:"path"`
-	Content          string `json:"content"`
-	ExpectedSnapshot string `json:"expected_snapshot,omitempty"`
-	CreateOnly       bool   `json:"create_only,omitempty"`
-}
-
-type FileEditInput struct {
-	Path     string               `json:"path"`
-	Snapshot string               `json:"snapshot"`
-	Edits    []workspace.HashEdit `json:"edits"`
-}
-
-type FileMoveInput struct {
-	From      string `json:"from"`
-	To        string `json:"to"`
-	Overwrite bool   `json:"overwrite,omitempty"`
-}
-
-type FileMoveOutput struct {
-	Moved bool   `json:"moved"`
-	From  string `json:"from"`
-	To    string `json:"to"`
-}
-
-type FileDeleteInput struct {
-	Path      string `json:"path"`
-	Recursive bool   `json:"recursive,omitempty"`
-}
-
-type FileDeleteOutput struct {
-	Deleted bool   `json:"deleted"`
-	Path    string `json:"path"`
-}
-
-type PatchApplyInput struct {
-	Patch     string `json:"patch"`
-	CheckOnly bool   `json:"check_only,omitempty"`
-}
-
-type PatchApplyOutput struct {
-	Applied   bool   `json:"applied"`
-	Valid     bool   `json:"valid"`
-	CheckOnly bool   `json:"check_only"`
-	Output    string `json:"output"`
-	ExitCode  int    `json:"exit_code"`
-}
-
-type GitStatusOutput struct {
-	ProjectID string `json:"project_id"`
-	Output    string `json:"output"`
-	ExitCode  int    `json:"exit_code"`
-}
-
-type GitDiffInput struct {
-	Staged   bool   `json:"staged,omitempty"`
-	Revision string `json:"revision,omitempty"`
-	Path     string `json:"path,omitempty"`
-	Stat     bool   `json:"stat,omitempty"`
-}
-
-type GitDiffOutput struct {
-	ProjectID string `json:"project_id"`
-	Output    string `json:"output"`
-	ExitCode  int    `json:"exit_code"`
-	Truncated bool   `json:"truncated"`
-}
-
-type CommandInput struct {
+type BashInput struct {
+	CWDInput
 	Command        string            `json:"command,omitempty" jsonschema:"Shell command. Prefer argv unless shell syntax is required."`
 	Argv           []string          `json:"argv,omitempty" jsonschema:"Executable followed by arguments."`
-	CWD            string            `json:"cwd,omitempty" jsonschema:"Working directory relative to the active project."`
 	Environment    map[string]string `json:"environment,omitempty"`
 	TimeoutSeconds int               `json:"timeout_seconds,omitempty"`
+	YieldTimeMS    int               `json:"yield_time_ms,omitempty" jsonschema:"How long to wait synchronously before promoting to a background job; maximum 30000."`
 }
 
-type CommandRunInput struct {
-	Command        string            `json:"command,omitempty" jsonschema:"Shell command. Prefer argv unless shell syntax is required."`
-	Argv           []string          `json:"argv,omitempty" jsonschema:"Executable followed by arguments."`
-	CWD            string            `json:"cwd,omitempty"`
+type JobInput struct {
+	CWDInput
+	Action         string            `json:"action" jsonschema:"Job action: start, poll, list, write, cancel, or forget."`
+	ID             string            `json:"id,omitempty" jsonschema:"Job/session ID returned by bash or job start."`
+	Cursor         int64             `json:"cursor,omitempty"`
+	Command        string            `json:"command,omitempty"`
+	Argv           []string          `json:"argv,omitempty"`
 	Environment    map[string]string `json:"environment,omitempty"`
 	TimeoutSeconds int               `json:"timeout_seconds,omitempty"`
-	YieldTimeMS    int               `json:"yield_time_ms,omitempty" jsonschema:"How long to wait synchronously before promoting to a background session; maximum 30000."`
+	Input          string            `json:"input,omitempty"`
+	CloseAfter     bool              `json:"close_after,omitempty"`
 }
 
-type ProcessPollInput struct {
-	SessionID string `json:"session_id,omitempty"`
-	Cursor    int64  `json:"cursor,omitempty"`
-	ListAll   bool   `json:"list_all,omitempty" jsonschema:"Return all process sessions instead of polling a specific one."`
-}
-
-type ProcessPollOutput struct {
-	SessionID string                `json:"session_id,omitempty"`
-	Status    string                `json:"status,omitempty"`
-	Output    string                `json:"output,omitempty"`
-	Cursor    int64                 `json:"cursor,omitempty"`
-	Truncated bool                  `json:"truncated,omitempty"`
+type JobOutput struct {
+	Action    string                `json:"action"`
+	Started   *proc.StartResult     `json:"started,omitempty"`
+	Poll      *proc.PollResult      `json:"poll,omitempty"`
 	Processes []proc.ProcessSummary `json:"processes,omitempty"`
 	Count     int                   `json:"count,omitempty"`
+	Written   int                   `json:"written,omitempty"`
+	Done      bool                  `json:"done,omitempty"`
 }
 
-type ProcessListOutput struct {
-	Processes []proc.ProcessSummary `json:"processes"`
-	Count     int                   `json:"count"`
+type PlanInput struct {
+	CWDInput
+	Task        string   `json:"task" jsonschema:"User request or desired outcome to plan for."`
+	Evidence    []string `json:"evidence,omitempty" jsonschema:"Files, commands, diagnostics, docs, or explicit user constraints already inspected."`
+	Constraints []string `json:"constraints,omitempty" jsonschema:"Safety limits, compatibility needs, repo conventions, test requirements, or tool-call budget."`
+	MaxChars    int      `json:"max_chars,omitempty" jsonschema:"Maximum markdown characters to return. Defaults to 8000."`
 }
 
-type ProcessWriteInput struct {
-	SessionID  string `json:"session_id"`
-	Input      string `json:"input,omitempty"`
-	CloseAfter bool   `json:"close_after,omitempty"`
+type PlanOutput struct {
+	CWD      string   `json:"cwd"`
+	Markdown string   `json:"markdown"`
+	Chars    int      `json:"chars"`
+	Sections []string `json:"sections"`
+	Warnings []string `json:"warnings,omitempty"`
 }
 
-type ProcessWriteOutput struct {
-	Written     int  `json:"written"`
-	StdinClosed bool `json:"stdin_closed"`
+type HandoffInput struct {
+	CWDInput
+	Task               string `json:"task" jsonschema:"Task to hand off for review or coordination."`
+	Question           string `json:"question,omitempty" jsonschema:"Specific reviewer ask, such as find risks or check validation gaps."`
+	MaxChars           int    `json:"max_chars,omitempty" jsonschema:"Maximum markdown characters to return. Defaults to 12000."`
+	IncludeDiff        bool   `json:"include_diff,omitempty" jsonschema:"Include git diff stat in addition to status."`
+	IncludeTodo        bool   `json:"include_todo,omitempty" jsonschema:"Include current todo state. Defaults to true."`
+	IncludeDiagnostics bool   `json:"include_diagnostics,omitempty" jsonschema:"Include CLI-backed LSP diagnostics when available."`
 }
 
-type SessionInput struct {
-	SessionID string `json:"session_id"`
+type HandoffOutput struct {
+	CWD      string   `json:"cwd"`
+	Packet   string   `json:"packet"`
+	Chars    int      `json:"chars"`
+	Included []string `json:"included"`
+	Omitted  []string `json:"omitted,omitempty"`
+	Warnings []string `json:"warnings,omitempty"`
 }
 
-type CancelOutput struct {
-	Cancelled bool `json:"cancelled"`
+type ReviewInput struct {
+	CWDInput
+	Validation []string `json:"validation,omitempty" jsonschema:"Validation commands and observed results to include in the final review."`
+	MaxChars   int      `json:"max_chars,omitempty" jsonschema:"Maximum markdown characters to return. Defaults to 10000."`
 }
 
-type ForgetOutput struct {
-	Forgotten bool `json:"forgotten"`
+type ReviewOutput struct {
+	CWD       string   `json:"cwd"`
+	Markdown  string   `json:"markdown"`
+	Chars     int      `json:"chars"`
+	Warnings  []string `json:"warnings,omitempty"`
+	GitStatus string   `json:"git_status,omitempty"`
+	DiffStat  string   `json:"diff_stat,omitempty"`
+}
+
+type LSPInput struct {
+	CWDInput
+	Action  string `json:"action" jsonschema:"LSP action: status, capabilities, diagnostics, definition, references, hover, symbols, rename, rename_file, code_actions, type_definition, implementation, reload, or request."`
+	File    string `json:"file,omitempty"`
+	Line    int    `json:"line,omitempty"`
+	Symbol  string `json:"symbol,omitempty"`
+	Query   string `json:"query,omitempty"`
+	NewName string `json:"new_name,omitempty"`
+	Apply   bool   `json:"apply,omitempty"`
+	Timeout int    `json:"timeout,omitempty" jsonschema:"Timeout in milliseconds."`
+	Payload string `json:"payload,omitempty"`
 }
 
 func (r *Registry) Register(server *mcp.Server) {
-	mcp.AddTool(server, readTool("project_list", "List projects", "List projects under the workspace root and identify the active project. Use active_only to return only the active project summary."), r.projectList)
-	mcp.AddTool(server, localWriteTool("project_create", "Create project", "Create a complete project directory from an empty, Go, Rust, Node, or Python template; initialize Git by default; and select it by default."), r.projectCreate)
-	mcp.AddTool(server, localWriteTool("project_select", "Select project", "Select which project subsequent file, Git, and command tools operate on."), r.projectSelect)
-	mcp.AddTool(server, readTool("plan_list", "List work plans", "List structured coding work plans for the active project and identify the active plan."), r.planList)
-	mcp.AddTool(server, localWriteTool("plan_create", "Create work plan", "Create and optionally activate a persistent coding plan with ordered phases, tasks, dependencies, priorities, and acceptance criteria."), r.planCreate)
-	mcp.AddTool(server, readTool("plan_get", "Inspect or select work plan", "Return a plan with progress, ready tasks, blocked tasks, notes, and verification evidence. Defaults to the active plan. Use select to activate a plan."), r.planGet)
-	mcp.AddTool(server, localWriteTool("plan_update", "Update work plan", "Update plan metadata or lifecycle status. A plan cannot complete while phases or tasks remain open."), r.planUpdate)
-	mcp.AddTool(server, localWriteTool("phase_update", "Update plan phase", "Update a phase status, summary, or blocker. Completing a phase requires all tasks to be terminal."), r.phaseUpdate)
-	mcp.AddTool(server, localWriteTool("phase_add", "Add plan phase", "Append a new ordered phase with optional tasks when inspection reveals additional work."), r.phaseAdd)
-	mcp.AddTool(server, localWriteTool("task_add", "Add plan task", "Add an actionable task to a plan phase with priority, acceptance criteria, and task-key dependencies."), r.taskAdd)
-	mcp.AddTool(server, localWriteTool("task_update", "Update plan task", "Record task status, progress notes, blockers, and verification evidence; plan and phase progress update automatically."), r.taskUpdate)
-	mcp.AddTool(server, readTool("workspace_info", "Workspace information", "Inspect the projects root, active project, task state directory, and recommended planning, edit, and command workflows."), r.workspaceInfo)
-	mcp.AddTool(server, readTool("workspace_tree", "List project tree", "List files and directories under the active project with bounded recursion."), r.workspaceTree)
-	mcp.AddTool(server, readTool("file_find", "Find files", "Find files in the active project using glob patterns such as **/*.go."), r.fileFind)
-	mcp.AddTool(server, readTool("file_read", "Read file", "Read UTF-8 text with a file snapshot and per-line hashes. Use hashline mode before file_edit."), r.fileRead)
-	mcp.AddTool(server, readTool("code_search", "Search code", "Search project text files with literal or regular-expression matching and return line hashes."), r.codeSearch)
-	mcp.AddTool(server, localWriteTool("file_write", "Write file", "Atomically create or replace a UTF-8 file. Use expected_snapshot when replacing an existing file."), r.fileWrite)
-	mcp.AddTool(server, localWriteTool("file_edit", "Hash-anchored line edit", "Atomically apply stale-safe line replacements and insertions against one file_read snapshot."), r.fileEdit)
-	mcp.AddTool(server, localWriteTool("file_move", "Move file", "Move or rename a file or directory inside the active project."), r.fileMove)
-	mcp.AddTool(server, destructiveTool("file_delete", "Delete path", "Delete a file or directory inside the active project."), r.fileDelete)
-	mcp.AddTool(server, localWriteTool("patch_apply", "Apply unified diff", "Validate or apply a standard unified diff. Prefer file_edit for small precise changes."), r.patchApply)
-	mcp.AddTool(server, readTool("git_status", "Git status", "Return porcelain Git status for the active project."), r.gitStatus)
-	mcp.AddTool(server, readTool("git_diff", "Git diff", "Return a bounded no-color Git diff for the active project."), r.gitDiff)
-	mcp.AddTool(server, unrestrictedCommandTool("command_run", "Run command", "Run an unrestricted command in the active project. Short commands complete inline; longer commands are promoted to a retained process session."), r.commandRun)
-	mcp.AddTool(server, unrestrictedCommandTool("process_start", "Start long-running process", "Start an unrestricted server, watcher, interactive command, or known long build as a retained background session."), r.processStart)
-	mcp.AddTool(server, readTool("process_poll", "Poll or list processes", "Read incremental output and completion state from a retained process session. Use list_all with no session_id to list all processes."), r.processPoll)
-	mcp.AddTool(server, localWriteTool("process_write_stdin", "Write process stdin", "Write input to a retained running process and optionally close stdin."), r.processWrite)
-	mcp.AddTool(server, destructiveTool("process_cancel", "Cancel process", "Terminate a retained process and its process group."), r.processCancel)
-	mcp.AddTool(server, localWriteTool("process_forget", "Forget process", "Remove a completed process session and retained output from memory."), r.processForget)
+	mcp.AddTool(server, readTool("workspace", "Workspace information", "Inspect the configured workspace root, resolved cwd, command policy, and harness workflows."), r.workspaceInfo)
+	mcp.AddTool(server, readTool("read", "Read path", "Read a UTF-8 text file with hashline anchors or list a directory tree from cwd."), r.read)
+	mcp.AddTool(server, localWriteTool("write", "Write file", "Atomically create or replace a UTF-8 file relative to cwd."), r.write)
+	mcp.AddTool(server, localWriteTool("edit", "Hash-anchored edit", "Atomically apply stale-safe line edits against one read snapshot."), r.edit)
+	mcp.AddTool(server, readTool("find", "Find paths", "Find files below cwd using glob patterns such as **/*.go."), r.find)
+	mcp.AddTool(server, readTool("search", "Search content", "Search text files below cwd with literal or regular-expression matching and return line hashes."), r.search)
+	mcp.AddTool(server, readTool("ast_grep", "AST grep", "Search code structurally with ast-grep patterns using the ast-grep CLI."), r.astGrep)
+	mcp.AddTool(server, localWriteTool("ast_edit", "AST edit", "Preview or apply structural rewrites with ast-grep."), r.astEdit)
+	mcp.AddTool(server, readTool("plan", "Evidence-backed plan", "Produce a standardized plan template grounded in inspected evidence, constraints, validation, risks, and open questions."), r.plan)
+	mcp.AddTool(server, readTool("handoff", "Reviewer handoff", "Generate a compact ChatGPT Web or peer-review packet with task, repo state, todos, diagnostics, and reviewer ask."), r.handoff)
+	mcp.AddTool(server, readTool("review", "Final review", "Summarize git status, diff stat, todo state, validation evidence, and warnings before the final response."), r.review)
+	mcp.AddTool(server, localWriteTool("todo", "Session todo", "Mutate or view a session-scoped phase/task todo list."), r.todo)
+	mcp.AddTool(server, localWriteTool("lsp", "Language server", "Inspect language-server status/capabilities and run CLI-backed diagnostics. Semantic JSON-RPC actions return unavailable until a persistent LSP client is configured."), r.lsp)
+	mcp.AddTool(server, unrestrictedCommandTool("bash", "Run command", "Run a command in cwd. Short commands complete inline; long commands are promoted to a retained job."), r.bash)
+	mcp.AddTool(server, unrestrictedCommandTool("job", "Manage jobs", "Start, poll, list, write stdin, cancel, or forget retained background jobs."), r.job)
 }
 
-func (r *Registry) projectList(_ context.Context, input ProjectListInput) (ProjectListOutput, error) {
-	if input.ActiveOnly {
-		_, summary, err := r.Projects.Active()
-		if err != nil {
-			return ProjectListOutput{}, err
-		}
-		return ProjectListOutput{WorkspaceRoot: r.Projects.Root(), ActiveProject: summary.ID, Projects: []project.Summary{summary}, Count: 1}, nil
-	}
-	projects, err := r.Projects.List()
+func (r *Registry) workspaceInfo(_ context.Context, input WorkspaceInput) (WorkspaceOutput, error) {
+	ws, err := r.workspace(input.CWD)
 	if err != nil {
-		return ProjectListOutput{}, err
+		return WorkspaceOutput{}, err
 	}
-	return ProjectListOutput{WorkspaceRoot: r.Projects.Root(), ActiveProject: r.Projects.ActiveID(), Projects: projects, Count: len(projects)}, nil
-}
-
-func (r *Registry) projectCreate(_ context.Context, input project.CreateRequest) (project.CreateResult, error) {
-	return r.Projects.Create(input)
-}
-
-func (r *Registry) projectSelect(_ context.Context, input ProjectSelectInput) (ProjectOutput, error) {
-	value, err := r.Projects.Select(input.ID)
-	return ProjectOutput{Project: value}, err
-}
-
-func (r *Registry) planList(context.Context, NoInput) (PlanListOutput, error) {
-	projectInfo, err := r.activeProjectSummary()
-	if err != nil {
-		return PlanListOutput{}, err
+	if input.Action != "" && input.Action != "info" {
+		return WorkspaceOutput{}, errors.New("workspace action must be info")
 	}
-	plans, active, err := r.Plans.List(projectInfo.ID)
-	if err != nil {
-		return PlanListOutput{}, err
-	}
-	return PlanListOutput{ProjectID: projectInfo.ID, ActivePlanID: active, Plans: plans, Count: len(plans)}, nil
-}
-
-func (r *Registry) planCreate(_ context.Context, input plan.CreateRequest) (plan.View, error) {
-	projectInfo, err := r.activeProjectSummary()
-	if err != nil {
-		return plan.View{}, err
-	}
-	return r.Plans.Create(projectInfo.ID, input)
-}
-
-func (r *Registry) planGet(_ context.Context, input PlanGetInput) (plan.View, error) {
-	projectInfo, err := r.activeProjectSummary()
-	if err != nil {
-		return plan.View{}, err
-	}
-	if input.Select && input.PlanID != "" {
-		if _, err := r.Plans.Select(projectInfo.ID, input.PlanID); err != nil {
-			return plan.View{}, err
-		}
-	}
-	return r.Plans.Get(projectInfo.ID, input.PlanID)
-}
-
-func (r *Registry) planUpdate(_ context.Context, input plan.UpdatePlanRequest) (plan.View, error) {
-	projectInfo, err := r.activeProjectSummary()
-	if err != nil {
-		return plan.View{}, err
-	}
-	return r.Plans.UpdatePlan(projectInfo.ID, input)
-}
-
-func (r *Registry) phaseUpdate(_ context.Context, input plan.UpdatePhaseRequest) (plan.View, error) {
-	projectInfo, err := r.activeProjectSummary()
-	if err != nil {
-		return plan.View{}, err
-	}
-	return r.Plans.UpdatePhase(projectInfo.ID, input)
-}
-
-func (r *Registry) phaseAdd(_ context.Context, input plan.AddPhaseRequest) (plan.View, error) {
-	projectInfo, err := r.activeProjectSummary()
-	if err != nil {
-		return plan.View{}, err
-	}
-	return r.Plans.AddPhase(projectInfo.ID, input)
-}
-
-func (r *Registry) taskAdd(_ context.Context, input plan.AddTaskRequest) (plan.View, error) {
-	projectInfo, err := r.activeProjectSummary()
-	if err != nil {
-		return plan.View{}, err
-	}
-	return r.Plans.AddTask(projectInfo.ID, input)
-}
-
-func (r *Registry) taskUpdate(_ context.Context, input plan.UpdateTaskRequest) (plan.View, error) {
-	projectInfo, err := r.activeProjectSummary()
-	if err != nil {
-		return plan.View{}, err
-	}
-	return r.Plans.UpdateTask(projectInfo.ID, input)
-}
-
-func (r *Registry) workspaceInfo(context.Context, NoInput) (WorkspaceInfoOutput, error) {
-	projects, err := r.Projects.List()
-	if err != nil {
-		return WorkspaceInfoOutput{}, err
-	}
-	value := WorkspaceInfoOutput{
-		WorkspaceRoot: r.Projects.Root(), ProjectCount: len(projects), CommandPolicy: r.Processes.Policy(),
-		PlanningWorkflow: "plan_list -> plan_create or plan_get -> task_update during work -> plan_get and plan_update after validation",
-		EditingWorkflow:  "file_read(mode=hashline) -> file_edit(snapshot + line hashes)",
-		CommandWorkflow:  "command_run for normal commands; process_start only for servers, watchers, interactive programs, or known long jobs",
-	}
-	if r.Plans != nil {
-		value.StateDir = r.Plans.StateDir()
+	value := WorkspaceOutput{
+		WorkspaceRoot:   r.root(),
+		CWD:             ws.Root,
+		CommandPolicy:   r.Processes.Policy(),
+		StateDB:         r.stateDB(),
+		DeleteEnabled:   ws.AllowDelete,
+		EditingWorkflow: "read(mode=hashline) -> edit(snapshot + line hashes); use write for new files or full rewrites",
+		CommandWorkflow: "bash for normal commands; job start only for servers, watchers, interactive programs, or known long jobs",
 	}
 	if r.Processes.Policy() == "allowlist" {
 		value.AllowedCommands = r.Processes.AllowedCommands()
 	}
-	if ws, summary, activeErr := r.Projects.Active(); activeErr == nil {
-		value.ActiveProject = &summary
-		value.DeleteEnabled = ws.AllowDelete
-	}
 	return value, nil
 }
 
-func (r *Registry) workspaceTree(_ context.Context, input WorkspaceTreeInput) (WorkspaceTreeOutput, error) {
-	ws, projectInfo, err := r.active()
-	if err != nil {
-		return WorkspaceTreeOutput{}, err
+func (r *Registry) stateDB() string {
+	if r.Store == nil {
+		return ""
 	}
-	if input.Depth == 0 {
-		input.Depth = 2
-	}
-	entries, truncated, err := ws.Tree(input.Path, input.Depth, input.MaxEntries, input.IncludeHidden)
-	return WorkspaceTreeOutput{ProjectID: projectInfo.ID, Entries: entries, Truncated: truncated}, err
+	return r.Store.Path()
 }
 
-func (r *Registry) fileFind(_ context.Context, input FileFindInput) (FileFindOutput, error) {
-	ws, projectInfo, err := r.active()
+func (r *Registry) read(_ context.Context, input ReadInput) (ReadOutput, error) {
+	ws, err := r.workspace(input.CWD)
 	if err != nil {
-		return FileFindOutput{}, err
+		return ReadOutput{}, err
+	}
+	if isHTTP(input.Path) {
+		content, err := readURL(input.Path)
+		return ReadOutput{CWD: ws.Root, Path: input.Path, Type: "url", Content: content}, err
+	}
+	if mapped, ok := r.internalPath(input.Path); ok {
+		input.Path = mapped
+	}
+	if archivePath, entry, ok := splitArchiveTarget(input.Path); ok {
+		content, err := readZipEntry(ws, archivePath, entry)
+		return ReadOutput{CWD: ws.Root, Path: input.Path, Type: "archive", Content: content}, err
+	}
+	if isZipPath(input.Path) {
+		entries, err := listZipEntries(ws, input.Path)
+		return ReadOutput{CWD: ws.Root, Path: input.Path, Type: "archive", Content: strings.Join(entries, "\n")}, err
+	}
+	if dbPath, selector, ok := splitSQLiteTarget(input.Path); ok || input.Query != "" || isSQLitePath(input.Path) {
+		if !ok {
+			dbPath = input.Path
+		}
+		tables, rows, err := readSQLite(ws, dbPath, selector, input.Query)
+		return ReadOutput{CWD: ws.Root, Path: input.Path, Type: "sqlite", Tables: tables, Rows: rows}, err
+	}
+	abs, err := ws.Resolve(input.Path, true)
+	if err != nil {
+		return ReadOutput{}, err
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return ReadOutput{}, err
+	}
+	if info.IsDir() {
+		if input.Depth == 0 {
+			input.Depth = 2
+		}
+		entries, truncated, err := ws.Tree(input.Path, input.Depth, input.MaxEntries, input.IncludeHidden)
+		return ReadOutput{CWD: ws.Root, Path: filepath.ToSlash(input.Path), Type: "directory", Entries: entries, Truncated: truncated}, err
+	}
+	if strings.HasSuffix(strings.ToLower(input.Path), ".ipynb") {
+		content, err := readNotebook(abs)
+		return ReadOutput{CWD: ws.Root, Path: filepath.ToSlash(input.Path), Type: "notebook", Content: content}, err
+	}
+	if strings.HasSuffix(strings.ToLower(input.Path), ".pdf") {
+		content, err := readPDF(abs)
+		return ReadOutput{CWD: ws.Root, Path: filepath.ToSlash(input.Path), Type: "pdf", Content: content}, err
+	}
+	file, err := ws.ReadFile(input.Path, input.StartLine, input.EndLine, input.Mode)
+	if err != nil {
+		return ReadOutput{}, err
+	}
+	return ReadOutput{CWD: ws.Root, Path: file.Path, Type: "file", File: &file, Truncated: file.Truncated}, nil
+}
+
+func (r *Registry) write(_ context.Context, input WriteInput) (WriteOutput, error) {
+	ws, err := r.workspace(input.CWD)
+	if err != nil {
+		return WriteOutput{}, err
+	}
+	if mapped, ok := r.internalPath(input.Path); ok {
+		input.Path = mapped
+	}
+	if archivePath, entry, ok := splitArchiveTarget(input.Path); ok {
+		if err := writeZipEntry(ws, archivePath, entry, input.Content); err != nil {
+			return WriteOutput{}, err
+		}
+		return WriteOutput{CWD: ws.Root, Type: "archive", Archive: map[string]any{"path": input.Path, "bytes": len(input.Content)}}, nil
+	}
+	if dbPath, selector, ok := splitSQLiteTarget(input.Path); ok {
+		rows, err := writeSQLite(ws, dbPath, selector, input.Content)
+		return WriteOutput{CWD: ws.Root, Type: "sqlite", SQLite: map[string]any{"path": input.Path, "rows_affected": rows}}, err
+	}
+	result, err := ws.WriteFile(input.Path, input.Content, input.ExpectedSnapshot, input.CreateOnly)
+	return WriteOutput{CWD: ws.Root, Type: "file", Result: result}, err
+}
+
+func (r *Registry) edit(_ context.Context, input EditInput) (EditOutput, error) {
+	ws, err := r.workspace(input.CWD)
+	if err != nil {
+		return EditOutput{}, err
+	}
+	result, err := ws.EditFile(input.Path, input.Snapshot, input.Edits)
+	return EditOutput{CWD: ws.Root, Result: result}, err
+}
+
+func (r *Registry) find(_ context.Context, input FindInput) (FindOutput, error) {
+	ws, err := r.workspace(input.CWD)
+	if err != nil {
+		return FindOutput{}, err
 	}
 	paths, truncated, err := ws.Find(input.Pattern, input.Path, input.IncludeHidden, input.MaxResults)
-	return FileFindOutput{ProjectID: projectInfo.ID, Paths: paths, Truncated: truncated}, err
+	return FindOutput{CWD: ws.Root, Paths: paths, Truncated: truncated}, err
 }
 
-func (r *Registry) fileRead(_ context.Context, input FileReadInput) (workspace.ReadResult, error) {
-	ws, _, err := r.active()
+func (r *Registry) search(_ context.Context, input SearchInput) (SearchOutput, error) {
+	ws, err := r.workspace(input.CWD)
 	if err != nil {
-		return workspace.ReadResult{}, err
+		return SearchOutput{}, err
 	}
-	return ws.ReadFile(input.Path, input.StartLine, input.EndLine, input.Mode)
-}
-
-func (r *Registry) codeSearch(_ context.Context, input CodeSearchInput) (CodeSearchOutput, error) {
-	ws, projectInfo, err := r.active()
-	if err != nil {
-		return CodeSearchOutput{}, err
+	if mapped, ok := r.internalPath(input.Path); ok {
+		input.Path = mapped
+	}
+	if archivePath, entry, ok := splitArchiveTarget(input.Path); ok {
+		content, err := readZipEntry(ws, archivePath, entry)
+		if err != nil {
+			return SearchOutput{}, err
+		}
+		matches, err := searchString(input.Path, content, input.Query, input.Regex, input.CaseSensitive, input.MaxResults)
+		return SearchOutput{CWD: ws.Root, Matches: matches}, err
+	}
+	if isZipPath(input.Path) {
+		matches, truncated, err := searchZip(ws, input.Path, input.Query, input.Regex, input.CaseSensitive, input.MaxResults)
+		return SearchOutput{CWD: ws.Root, Matches: matches, Truncated: truncated}, err
 	}
 	matches, truncated, err := ws.Search(input.Query, input.Path, input.Glob, input.Regex, input.CaseSensitive, input.IncludeHidden, input.MaxResults)
-	return CodeSearchOutput{ProjectID: projectInfo.ID, Matches: matches, Truncated: truncated}, err
+	return SearchOutput{CWD: ws.Root, Matches: matches, Truncated: truncated}, err
 }
 
-func (r *Registry) fileWrite(_ context.Context, input FileWriteInput) (workspace.WriteResult, error) {
-	ws, _, err := r.active()
+func (r *Registry) astGrep(_ context.Context, input AstGrepInput) (AstGrepOutput, error) {
+	ws, err := r.workspace(input.CWD)
 	if err != nil {
-		return workspace.WriteResult{}, err
+		return AstGrepOutput{}, err
 	}
-	return ws.WriteFile(input.Path, input.Content, input.ExpectedSnapshot, input.CreateOnly)
+	if strings.TrimSpace(input.Pattern) == "" {
+		return AstGrepOutput{}, errors.New("pat is required")
+	}
+	if len(input.Paths) == 0 {
+		input.Paths = []string{"."}
+	}
+	args := []string{"run", "--pattern", input.Pattern}
+	for _, p := range input.Paths {
+		args = append(args, filepath.ToSlash(p))
+	}
+	output, err := runAstGrep(ws.Root, args...)
+	return AstGrepOutput{CWD: ws.Root, Output: output}, err
 }
 
-func (r *Registry) fileEdit(_ context.Context, input FileEditInput) (workspace.EditResult, error) {
-	ws, _, err := r.active()
+func (r *Registry) astEdit(_ context.Context, input AstEditInput) (AstEditOutput, error) {
+	ws, err := r.workspace(input.CWD)
 	if err != nil {
-		return workspace.EditResult{}, err
+		return AstEditOutput{}, err
 	}
-	return ws.EditFile(input.Path, input.Snapshot, input.Edits)
-}
-
-func (r *Registry) fileMove(_ context.Context, input FileMoveInput) (FileMoveOutput, error) {
-	ws, _, err := r.active()
-	if err != nil {
-		return FileMoveOutput{}, err
+	if len(input.Ops) == 0 {
+		return AstEditOutput{}, errors.New("ops is required")
 	}
-	if err := ws.Move(input.From, input.To, input.Overwrite); err != nil {
-		return FileMoveOutput{}, err
+	if len(input.Paths) == 0 {
+		input.Paths = []string{"."}
 	}
-	return FileMoveOutput{Moved: true, From: filepath.ToSlash(input.From), To: filepath.ToSlash(input.To)}, nil
-}
-
-func (r *Registry) fileDelete(_ context.Context, input FileDeleteInput) (FileDeleteOutput, error) {
-	ws, _, err := r.active()
-	if err != nil {
-		return FileDeleteOutput{}, err
-	}
-	if err := ws.Delete(input.Path, input.Recursive); err != nil {
-		return FileDeleteOutput{}, err
-	}
-	return FileDeleteOutput{Deleted: true, Path: filepath.ToSlash(input.Path)}, nil
-}
-
-func (r *Registry) patchApply(_ context.Context, input PatchApplyInput) (PatchApplyOutput, error) {
-	ws, _, err := r.active()
-	if err != nil {
-		return PatchApplyOutput{}, err
-	}
-	result, callErr := ws.ApplyPatch(input.Patch, input.CheckOnly)
-	return PatchApplyOutput{Applied: callErr == nil && !input.CheckOnly, Valid: callErr == nil, CheckOnly: input.CheckOnly, Output: result.Output, ExitCode: result.ExitCode}, callErr
-}
-
-func (r *Registry) gitStatus(context.Context, NoInput) (GitStatusOutput, error) {
-	ws, projectInfo, err := r.active()
-	if err != nil {
-		return GitStatusOutput{}, err
-	}
-	result, err := ws.Git("status", "--porcelain=v1", "--branch", "--untracked-files=all")
-	return GitStatusOutput{ProjectID: projectInfo.ID, Output: truncate(result.Output, 2<<20), ExitCode: result.ExitCode}, err
-}
-
-func (r *Registry) gitDiff(_ context.Context, input GitDiffInput) (GitDiffOutput, error) {
-	ws, projectInfo, err := r.active()
-	if err != nil {
-		return GitDiffOutput{}, err
-	}
-	if strings.HasPrefix(input.Revision, "-") || strings.ContainsRune(input.Revision, '\x00') {
-		return GitDiffOutput{}, errors.New("invalid revision")
-	}
-	args := []string{"diff", "--no-ext-diff", "--no-color"}
-	if input.Stat {
-		args = append(args, "--stat")
-	}
-	if input.Staged {
-		args = append(args, "--cached")
-	}
-	if input.Revision != "" {
-		args = append(args, input.Revision)
-	}
-	if input.Path != "" {
-		if _, err := ws.Resolve(input.Path, false); err != nil {
-			return GitDiffOutput{}, err
+	var combined strings.Builder
+	for _, op := range input.Ops {
+		if strings.TrimSpace(op.Pattern) == "" {
+			return AstEditOutput{}, errors.New("op pat is required")
 		}
-		args = append(args, "--", filepath.ToSlash(input.Path))
+		args := []string{"run", "--pattern", op.Pattern, "--rewrite", op.Out}
+		if input.Apply {
+			args = append(args, "--update-all")
+		}
+		args = append(args, input.Paths...)
+		out, err := runAstGrep(ws.Root, args...)
+		if err != nil {
+			return AstEditOutput{}, err
+		}
+		combined.WriteString(out)
+		if !strings.HasSuffix(out, "\n") {
+			combined.WriteByte('\n')
+		}
 	}
-	result, err := ws.Git(args...)
-	output, truncated := truncateFlag(result.Output, 4<<20)
-	return GitDiffOutput{ProjectID: projectInfo.ID, Output: output, ExitCode: result.ExitCode, Truncated: truncated}, err
+	return AstEditOutput{CWD: ws.Root, Applied: input.Apply, Output: combined.String()}, nil
 }
 
-func (r *Registry) commandRun(_ context.Context, input CommandRunInput) (proc.RunResult, error) {
-	ws, _, err := r.active()
+func (r *Registry) plan(_ context.Context, input PlanInput) (PlanOutput, error) {
+	ws, err := r.workspace(input.CWD)
+	if err != nil {
+		return PlanOutput{}, err
+	}
+	if strings.TrimSpace(input.Task) == "" {
+		return PlanOutput{}, errors.New("task is required")
+	}
+	warnings := []string{}
+	if len(input.Evidence) == 0 {
+		warnings = append(warnings, "no evidence supplied; inspect files, commands, diagnostics, docs, or user constraints before executing")
+	}
+	var b strings.Builder
+	b.WriteString("# Plan\n\n")
+	writeSection(&b, "Goal", []string{strings.TrimSpace(input.Task)})
+	writeSection(&b, "Evidence", defaultList(input.Evidence, "Unknown: no inspected evidence supplied yet."))
+	writeSection(&b, "Constraints", defaultList(input.Constraints, "Unknown: inspect repo conventions, compatibility needs, validation requirements, and tool-call budget."))
+	writeSection(&b, "Approach", []string{
+		"Inspect the smallest relevant files, callers, tests, diagnostics, and tool availability.",
+		"Implement the smallest correct change that satisfies the request and preserves repository conventions.",
+		"Update or add tests/docs only where they directly prove or explain the change.",
+	})
+	writeSection(&b, "Validation", []string{
+		"Run the narrowest relevant check first.",
+		"Run broader tests, build, lint, or diagnostics when the changed surface warrants it.",
+		"If a check is unavailable, record the exact limitation and fallback evidence.",
+	})
+	writeSection(&b, "Risks", []string{"Unknown until implementation diff and validation results are reviewed."})
+	writeSection(&b, "Open Questions", []string{"None known. Ask only if a decision blocks correctness or materially changes the approach."})
+	writeSection(&b, "Ready State", []string{"ready if the evidence is sufficient; otherwise inspect before executing."})
+	markdown, truncated := limitMarkdown(b.String(), maxOrDefault(input.MaxChars, 8000))
+	if truncated {
+		warnings = append(warnings, "plan truncated to max_chars")
+	}
+	sections := []string{"Goal", "Evidence", "Constraints", "Approach", "Validation", "Risks", "Open Questions", "Ready State"}
+	return PlanOutput{CWD: ws.Root, Markdown: markdown, Chars: len(markdown), Sections: sections, Warnings: warnings}, nil
+}
+
+func (r *Registry) handoff(ctx context.Context, input HandoffInput) (HandoffOutput, error) {
+	ws, err := r.workspace(input.CWD)
+	if err != nil {
+		return HandoffOutput{}, err
+	}
+	if strings.TrimSpace(input.Task) == "" {
+		return HandoffOutput{}, errors.New("task is required")
+	}
+	warnings := []string{}
+	included := []string{"workspace", "git_status"}
+	omitted := []string{}
+	gitStatus, gitWarnings := runGit(ctx, ws.Root, "status", "--short")
+	warnings = append(warnings, gitWarnings...)
+	var diffStat string
+	if input.IncludeDiff {
+		diffStat, gitWarnings = runGit(ctx, ws.Root, "diff", "--stat")
+		warnings = append(warnings, gitWarnings...)
+		included = append(included, "diff_stat")
+	} else {
+		omitted = append(omitted, "diff_stat")
+	}
+	includeTodo := input.IncludeTodo || !input.IncludeDiagnostics && !input.IncludeDiff
+	todoSummary := ""
+	if includeTodo {
+		var todoErr error
+		todoSummary, todoErr = r.currentTodoSummary(ctx, input.CWD)
+		if todoErr != nil {
+			warnings = append(warnings, "todo unavailable: "+todoErr.Error())
+		}
+		included = append(included, "todo")
+	} else {
+		omitted = append(omitted, "todo")
+	}
+	diagnostics := ""
+	if input.IncludeDiagnostics {
+		result, err := lsp.Run(lsp.Request{Action: "diagnostics", CWD: ws.Root, Timeout: 10000})
+		if err != nil {
+			warnings = append(warnings, "diagnostics unavailable: "+err.Error())
+		} else {
+			data, _ := json.MarshalIndent(result, "", "  ")
+			diagnostics = string(data)
+			included = append(included, "diagnostics")
+		}
+	} else {
+		omitted = append(omitted, "diagnostics")
+	}
+	var b strings.Builder
+	b.WriteString("# Handoff Packet\n\n")
+	writeSection(&b, "Task", []string{strings.TrimSpace(input.Task)})
+	writeSection(&b, "Repo Context", []string{"Workspace root: " + r.root(), "Resolved cwd: " + ws.Root})
+	writeSection(&b, "Current State", []string{"Git status:\n" + emptyAs(gitStatus, "clean or unavailable"), "Todo:\n" + emptyAs(todoSummary, "not included or empty")})
+	if diffStat != "" {
+		writeSection(&b, "Diff Stat", []string{diffStat})
+	}
+	if diagnostics != "" {
+		writeSection(&b, "Diagnostics", []string{diagnostics})
+	}
+	writeSection(&b, "Reviewer Ask", []string{emptyAs(strings.TrimSpace(input.Question), "Find risks, missing evidence, and validation gaps.")})
+	packet, truncated := limitMarkdown(b.String(), maxOrDefault(input.MaxChars, 12000))
+	if truncated {
+		warnings = append(warnings, "handoff packet truncated to max_chars")
+	}
+	return HandoffOutput{CWD: ws.Root, Packet: packet, Chars: len(packet), Included: included, Omitted: omitted, Warnings: warnings}, nil
+}
+
+func (r *Registry) review(ctx context.Context, input ReviewInput) (ReviewOutput, error) {
+	ws, err := r.workspace(input.CWD)
+	if err != nil {
+		return ReviewOutput{}, err
+	}
+	warnings := []string{}
+	gitStatus, gitWarnings := runGit(ctx, ws.Root, "status", "--short")
+	warnings = append(warnings, gitWarnings...)
+	diffStat, gitWarnings := runGit(ctx, ws.Root, "diff", "--stat")
+	warnings = append(warnings, gitWarnings...)
+	jobs := r.Processes.List()
+	if len(jobs) > 0 {
+		warnings = append(warnings, fmt.Sprintf("%d retained job(s) still tracked", len(jobs)))
+	}
+	if len(input.Validation) == 0 {
+		warnings = append(warnings, "no validation evidence supplied")
+	}
+	var b strings.Builder
+	b.WriteString("# Final Review\n\n")
+	writeSection(&b, "Git Status", []string{emptyAs(gitStatus, "clean")})
+	writeSection(&b, "Diff Stat", []string{emptyAs(diffStat, "no unstaged diff stat")})
+	todoSummary, todoErr := r.currentTodoSummary(ctx, input.CWD)
+	if todoErr != nil {
+		warnings = append(warnings, "todo unavailable: "+todoErr.Error())
+	}
+	writeSection(&b, "Todo", []string{emptyAs(todoSummary, "empty")})
+	writeSection(&b, "Validation", defaultList(input.Validation, "No validation evidence supplied."))
+	writeSection(&b, "Warnings", defaultList(warnings, "None."))
+	markdown, truncated := limitMarkdown(b.String(), maxOrDefault(input.MaxChars, 10000))
+	if truncated {
+		warnings = append(warnings, "review truncated to max_chars")
+	}
+	return ReviewOutput{CWD: ws.Root, Markdown: markdown, Chars: len(markdown), Warnings: warnings, GitStatus: gitStatus, DiffStat: diffStat}, nil
+}
+
+func (r *Registry) todo(ctx context.Context, input TodoInput) (TodoOutput, error) {
+	scope, err := r.todoScope(ctx, input.CWD)
+	if err != nil {
+		return TodoOutput{}, err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	state, err := r.loadTodoStateLocked(ctx, scope.ID)
+	if err != nil {
+		return TodoOutput{}, err
+	}
+	previous := cloneTodos(state.todos)
+	next := cloneTodos(previous)
+	var completed []string
+	op := strings.ToLower(strings.TrimSpace(input.Op))
+	switch op {
+	case "init":
+		next, err = normalizeTodoList(input.List)
+	case "view":
+	case "append":
+		next, err = todoAppend(next, input.Phase, input.Items)
+	case "start":
+		err = todoSet(next, input.Phase, input.Task, "in_progress", false)
+	case "done":
+		completed, err = todoDone(next, input.Phase, input.Task)
+	case "drop":
+		err = todoSet(next, input.Phase, input.Task, "abandoned", input.Task == "")
+	case "rm":
+		next, err = todoRemove(next, input.Phase, input.Task)
+	case "archive":
+		next = nil
+	default:
+		err = errors.New("todo op must be init, view, start, done, drop, rm, append, or archive")
+	}
+	if err != nil {
+		return r.todoOutput(input.Op, previous, completed, state), err
+	}
+	if op != "view" {
+		state.todos = next
+		now := time.Now().UTC()
+		if state.created.IsZero() || op == "init" {
+			state.created = now
+		}
+		state.updated = now
+		if op == "archive" {
+			state.status = "archived"
+		} else if op == "rm" && len(next) == 0 {
+			state.status = "cleared"
+		} else {
+			state.status = "active"
+		}
+		if err := r.saveTodoStateLocked(ctx, scope.ID, state); err != nil {
+			return TodoOutput{}, err
+		}
+	}
+	return r.todoOutput(input.Op, cloneTodos(state.todos), completed, state), nil
+}
+
+func (r *Registry) todoOutput(op string, phases []TodoPhase, completed []string, state *todoState) TodoOutput {
+	status := state.status
+	if status == "" {
+		status = "active"
+	}
+	updated := state.updated
+	age := int64(0)
+	if !updated.IsZero() {
+		age = int64(time.Since(updated).Seconds())
+	}
+	out := TodoOutput{Op: op, Status: status, Phases: phases, CompletedTasks: completed, AgeSeconds: age, Stale: age > int64((7 * 24 * time.Hour).Seconds()), Summary: formatTodos(phases)}
+	if !state.created.IsZero() {
+		out.CreatedAt = state.created.Format(time.RFC3339)
+	}
+	if !updated.IsZero() {
+		out.UpdatedAt = updated.Format(time.RFC3339)
+	}
+	return out
+}
+
+func (r *Registry) loadTodoStateLocked(ctx context.Context, scopeID string) (*todoState, error) {
+	if r.todoCache == nil {
+		r.todoCache = make(map[string]*todoState)
+	}
+	if state, ok := r.todoCache[scopeID]; ok {
+		return state, nil
+	}
+	state := &todoState{status: "active"}
+	if r.Store == nil {
+		r.todoCache[scopeID] = state
+		return state, nil
+	}
+	record, ok, err := r.Store.TodoJSON(ctx, scopeID)
+	if err != nil {
+		return nil, err
+	}
+	if ok && strings.TrimSpace(record.Data) != "" && record.Status == "active" {
+		var phases []TodoPhase
+		if err := json.Unmarshal([]byte(record.Data), &phases); err != nil {
+			return nil, err
+		}
+		state.todos = phases
+		state.status = record.Status
+		state.created = record.CreatedAt
+		state.updated = record.UpdatedAt
+	} else if ok {
+		state.status = record.Status
+		state.created = record.CreatedAt
+		state.updated = record.UpdatedAt
+	}
+	r.todoCache[scopeID] = state
+	return state, nil
+}
+
+func (r *Registry) saveTodoStateLocked(ctx context.Context, scopeID string, state *todoState) error {
+	if r.Store == nil {
+		return nil
+	}
+	data, err := json.Marshal(state.todos)
+	if err != nil {
+		return err
+	}
+	return r.Store.SaveTodoJSON(ctx, scopeID, string(data), state.status)
+}
+
+func (r *Registry) todoScope(ctx context.Context, cwd string) (todoScope, error) {
+	ws, err := r.workspace(cwd)
+	if err != nil {
+		return todoScope{}, err
+	}
+	scopeRoot := ws.Root
+	if repoRoot, ok := gitRepoRoot(ctx, ws.Root); ok {
+		scopeRoot = repoRoot
+	}
+	canonical, err := filepath.EvalSymlinks(scopeRoot)
+	if err != nil {
+		return todoScope{}, fmt.Errorf("resolve todo scope: %w", err)
+	}
+	if r.Store != nil {
+		record, err := r.Store.TouchWorkspace(ctx, canonical)
+		if err != nil {
+			return todoScope{}, err
+		}
+		return todoScope{ID: record.ID, Root: record.CanonicalPath}, nil
+	}
+	return todoScope{ID: idForPath(canonical), Root: canonical}, nil
+}
+
+func gitRepoRoot(ctx context.Context, cwd string) (string, bool) {
+	bin, err := exec.LookPath("git")
+	if err != nil {
+		return "", false
+	}
+	cmdCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(cmdCtx, bin, "rev-parse", "--show-toplevel")
+	cmd.Dir = cwd
+	out, err := cmd.Output()
+	if err != nil {
+		return "", false
+	}
+	root := strings.TrimSpace(string(out))
+	if root == "" {
+		return "", false
+	}
+	return root, true
+}
+
+func idForPath(path string) string {
+	sum := sha256.Sum256([]byte(path))
+	return hex.EncodeToString(sum[:8])
+}
+
+func (r *Registry) lsp(_ context.Context, input LSPInput) (lsp.Result, error) {
+	ws, err := r.workspace(input.CWD)
+	if err != nil {
+		return lsp.Result{}, err
+	}
+	if input.File != "" {
+		if _, err := ws.Resolve(input.File, true); err != nil {
+			return lsp.Result{}, err
+		}
+	}
+	return lsp.Run(lsp.Request{
+		Action: input.Action, CWD: ws.Root, File: input.File, Line: input.Line, Symbol: input.Symbol,
+		Query: input.Query, NewName: input.NewName, Apply: input.Apply, Timeout: input.Timeout, Payload: input.Payload,
+	})
+}
+
+func (r *Registry) bash(_ context.Context, input BashInput) (proc.RunResult, error) {
+	ws, err := r.workspace(input.CWD)
 	if err != nil {
 		return proc.RunResult{}, err
 	}
@@ -536,118 +878,856 @@ func (r *Registry) commandRun(_ context.Context, input CommandRunInput) (proc.Ru
 		yield = time.Duration(input.YieldTimeMS) * time.Millisecond
 	}
 	return r.Processes.Run(proc.StartRequest{
-		Command: input.Command, Argv: input.Argv, CWD: input.CWD, Environment: input.Environment,
+		Command: input.Command, Argv: input.Argv, Environment: input.Environment,
 		TimeoutSeconds: input.TimeoutSeconds, BaseDir: ws.Root,
 	}, yield)
 }
 
-func (r *Registry) processStart(_ context.Context, input CommandInput) (proc.StartResult, error) {
-	ws, _, err := r.active()
-	if err != nil {
-		return proc.StartResult{}, err
-	}
-	return r.Processes.Start(proc.StartRequest{
-		Command: input.Command, Argv: input.Argv, CWD: input.CWD, Environment: input.Environment,
-		TimeoutSeconds: input.TimeoutSeconds, BaseDir: ws.Root,
-	})
-}
-
-func (r *Registry) processPoll(_ context.Context, input ProcessPollInput) (ProcessPollOutput, error) {
-	if input.ListAll && input.SessionID == "" {
+func (r *Registry) job(_ context.Context, input JobInput) (JobOutput, error) {
+	switch strings.ToLower(strings.TrimSpace(input.Action)) {
+	case "start":
+		ws, err := r.workspace(input.CWD)
+		if err != nil {
+			return JobOutput{}, err
+		}
+		started, err := r.Processes.Start(proc.StartRequest{
+			Command: input.Command, Argv: input.Argv, Environment: input.Environment,
+			TimeoutSeconds: input.TimeoutSeconds, BaseDir: ws.Root,
+		})
+		return JobOutput{Action: "start", Started: &started}, err
+	case "poll":
+		poll, err := r.Processes.Poll(input.ID, input.Cursor)
+		return JobOutput{Action: "poll", Poll: &poll}, err
+	case "list":
 		processes := r.Processes.List()
-		return ProcessPollOutput{Processes: processes, Count: len(processes)}, nil
+		return JobOutput{Action: "list", Processes: processes, Count: len(processes)}, nil
+	case "write":
+		if err := r.Processes.WriteStdin(input.ID, input.Input, input.CloseAfter); err != nil {
+			return JobOutput{}, err
+		}
+		return JobOutput{Action: "write", Written: len(input.Input), Done: true}, nil
+	case "cancel":
+		if err := r.Processes.Cancel(input.ID); err != nil {
+			return JobOutput{}, err
+		}
+		return JobOutput{Action: "cancel", Done: true}, nil
+	case "forget":
+		if err := r.Processes.Forget(input.ID); err != nil {
+			return JobOutput{}, err
+		}
+		return JobOutput{Action: "forget", Done: true}, nil
+	default:
+		return JobOutput{}, errors.New("job action must be start, poll, list, write, cancel, or forget")
 	}
-	poll, err := r.Processes.Poll(input.SessionID, input.Cursor)
+}
+
+func (r *Registry) workspace(cwd string) (*workspace.Workspace, error) {
+	root := r.root()
+	if root == "" {
+		return nil, errors.New("workspace root is not configured")
+	}
+	base := root
+	if strings.TrimSpace(cwd) != "" {
+		if strings.ContainsRune(cwd, '\x00') {
+			return nil, errors.New("cwd contains NUL")
+		}
+		if filepath.IsAbs(cwd) {
+			base = filepath.Clean(cwd)
+		} else {
+			base = filepath.Join(root, filepath.Clean(cwd))
+		}
+	}
+	resolved, err := filepath.EvalSymlinks(base)
 	if err != nil {
-		return ProcessPollOutput{}, err
+		return nil, fmt.Errorf("resolve cwd: %w", err)
 	}
-	return ProcessPollOutput{SessionID: poll.SessionID, Status: poll.Status, Output: poll.Output, Cursor: poll.NextCursor, Truncated: poll.Truncated}, nil
+	if !isWithin(root, resolved) {
+		return nil, errors.New("cwd escapes workspace root")
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, errors.New("cwd is not a directory")
+	}
+	return &workspace.Workspace{
+		Root: resolved, MaxFileBytes: r.MaxFileBytes, MaxSearchResults: r.MaxSearchResults,
+		MaxTreeEntries: r.MaxTreeEntries, AllowDelete: r.AllowDelete,
+	}, nil
 }
 
-func (r *Registry) processWrite(_ context.Context, input ProcessWriteInput) (ProcessWriteOutput, error) {
-	if err := r.Processes.WriteStdin(input.SessionID, input.Input, input.CloseAfter); err != nil {
-		return ProcessWriteOutput{}, err
+func (r *Registry) root() string {
+	root := strings.TrimSpace(r.Root)
+	if root == "" {
+		return ""
 	}
-	return ProcessWriteOutput{Written: len(input.Input), StdinClosed: input.CloseAfter}, nil
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return root
+	}
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return abs
+	}
+	return resolved
 }
 
-func (r *Registry) processCancel(_ context.Context, input SessionInput) (CancelOutput, error) {
-	if err := r.Processes.Cancel(input.SessionID); err != nil {
-		return CancelOutput{}, err
-	}
-	return CancelOutput{Cancelled: true}, nil
+func isWithin(root, candidate string) bool {
+	rel, err := filepath.Rel(root, candidate)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-func (r *Registry) processForget(_ context.Context, input SessionInput) (ForgetOutput, error) {
-	if err := r.Processes.Forget(input.SessionID); err != nil {
-		return ForgetOutput{}, err
-	}
-	return ForgetOutput{Forgotten: true}, nil
+func isHTTP(path string) bool {
+	return strings.HasPrefix(strings.ToLower(path), "http://") || strings.HasPrefix(strings.ToLower(path), "https://")
 }
 
-func (r *Registry) activeProjectSummary() (project.Summary, error) {
-	if r.Projects == nil {
-		return project.Summary{}, errors.New("project manager is not configured")
+func readURL(target string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+	if err != nil {
+		return "", err
 	}
-	if r.Plans == nil {
-		return project.Summary{}, errors.New("plan manager is not configured")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", err
 	}
-	_, summary, err := r.Projects.Active()
-	return summary, err
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", fmt.Errorf("url returned status %s", resp.Status)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
 }
 
-func (r *Registry) active() (*workspace.Workspace, project.Summary, error) {
-	if r.Projects == nil {
-		return nil, project.Summary{}, errors.New("project manager is not configured")
+func (r *Registry) internalPath(path string) (string, bool) {
+	if strings.HasPrefix(path, "workspace://") {
+		return strings.TrimPrefix(path, "workspace://"), true
 	}
-	return r.Projects.Active()
+	if path == "state://db" && r.Store != nil {
+		root := r.root()
+		rel, err := filepath.Rel(root, r.Store.Path())
+		if err == nil && !strings.HasPrefix(rel, "..") {
+			return filepath.ToSlash(rel), true
+		}
+	}
+	return "", false
+}
+
+func splitArchiveTarget(path string) (string, string, bool) {
+	lower := strings.ToLower(path)
+	for _, ext := range []string{".zip"} {
+		idx := strings.Index(lower, ext+":")
+		if idx < 0 {
+			continue
+		}
+		archive := path[:idx+len(ext)]
+		entry := strings.TrimPrefix(path[idx+len(ext):], ":")
+		return archive, strings.TrimLeft(filepath.ToSlash(entry), "/"), entry != ""
+	}
+	return "", "", false
+}
+
+func isZipPath(path string) bool { return strings.HasSuffix(strings.ToLower(path), ".zip") }
+
+func listZipEntries(ws *workspace.Workspace, archivePath string) ([]string, error) {
+	abs, err := ws.Resolve(archivePath, true)
+	if err != nil {
+		return nil, err
+	}
+	r, err := zip.OpenReader(abs)
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	entries := make([]string, 0, len(r.File))
+	for _, file := range r.File {
+		entries = append(entries, file.Name)
+	}
+	sort.Strings(entries)
+	return entries, nil
+}
+
+func readZipEntry(ws *workspace.Workspace, archivePath, entry string) (string, error) {
+	abs, err := ws.Resolve(archivePath, true)
+	if err != nil {
+		return "", err
+	}
+	r, err := zip.OpenReader(abs)
+	if err != nil {
+		return "", err
+	}
+	defer r.Close()
+	for _, file := range r.File {
+		if file.Name != entry {
+			continue
+		}
+		rc, err := file.Open()
+		if err != nil {
+			return "", err
+		}
+		defer rc.Close()
+		data, err := io.ReadAll(io.LimitReader(rc, ws.MaxFileBytes+1))
+		if err != nil {
+			return "", err
+		}
+		if int64(len(data)) > ws.MaxFileBytes {
+			return "", errors.New("archive entry exceeds maximum readable size")
+		}
+		return string(data), nil
+	}
+	return "", fmt.Errorf("archive entry %q not found", entry)
+}
+
+func writeZipEntry(ws *workspace.Workspace, archivePath, entry, content string) error {
+	abs, err := ws.Resolve(archivePath, false)
+	if err != nil {
+		return err
+	}
+	if int64(len(content)) > ws.MaxFileBytes {
+		return errors.New("content exceeds maximum file size")
+	}
+	entries := map[string][]byte{}
+	if existing, err := zip.OpenReader(abs); err == nil {
+		for _, file := range existing.File {
+			rc, err := file.Open()
+			if err != nil {
+				_ = existing.Close()
+				return err
+			}
+			data, err := io.ReadAll(rc)
+			_ = rc.Close()
+			if err != nil {
+				_ = existing.Close()
+				return err
+			}
+			entries[file.Name] = data
+		}
+		_ = existing.Close()
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	entries[entry] = []byte(content)
+	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+		return err
+	}
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	names := make([]string, 0, len(entries))
+	for name := range entries {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		w, err := zw.Create(name)
+		if err != nil {
+			_ = zw.Close()
+			return err
+		}
+		if _, err := w.Write(entries[name]); err != nil {
+			_ = zw.Close()
+			return err
+		}
+	}
+	if err := zw.Close(); err != nil {
+		return err
+	}
+	return os.WriteFile(abs, buf.Bytes(), 0o644)
+}
+
+func searchZip(ws *workspace.Workspace, archivePath, query string, regex, caseSensitive bool, maxResults int) ([]workspace.SearchMatch, bool, error) {
+	abs, err := ws.Resolve(archivePath, true)
+	if err != nil {
+		return nil, false, err
+	}
+	r, err := zip.OpenReader(abs)
+	if err != nil {
+		return nil, false, err
+	}
+	defer r.Close()
+	var matches []workspace.SearchMatch
+	limit := maxResults
+	if limit <= 0 || limit > ws.MaxSearchResults {
+		limit = ws.MaxSearchResults
+	}
+	for _, file := range r.File {
+		if len(matches) >= limit {
+			return matches, true, nil
+		}
+		rc, err := file.Open()
+		if err != nil {
+			return nil, false, err
+		}
+		data, err := io.ReadAll(io.LimitReader(rc, ws.MaxFileBytes+1))
+		_ = rc.Close()
+		if err != nil {
+			return nil, false, err
+		}
+		if int64(len(data)) > ws.MaxFileBytes {
+			continue
+		}
+		entryMatches, err := searchString(archivePath+":"+file.Name, string(data), query, regex, caseSensitive, limit-len(matches))
+		if err != nil {
+			return nil, false, err
+		}
+		matches = append(matches, entryMatches...)
+	}
+	return matches, false, nil
+}
+
+func searchString(path, content, query string, regexMode, caseSensitive bool, maxResults int) ([]workspace.SearchMatch, error) {
+	if strings.TrimSpace(query) == "" {
+		return nil, errors.New("query is required")
+	}
+	if maxResults <= 0 {
+		maxResults = 100
+	}
+	pattern := query
+	if !regexMode {
+		pattern = regexp.QuoteMeta(query)
+	}
+	if !caseSensitive {
+		pattern = "(?i)" + pattern
+	}
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return nil, err
+	}
+	var matches []workspace.SearchMatch
+	for i, line := range strings.Split(content, "\n") {
+		loc := re.FindStringIndex(line)
+		if loc == nil {
+			continue
+		}
+		matches = append(matches, workspace.SearchMatch{Path: path, Line: i + 1, Column: loc[0] + 1, Preview: strings.TrimSpace(line)})
+		if len(matches) >= maxResults {
+			break
+		}
+	}
+	return matches, nil
+}
+
+func readNotebook(abs string) (string, error) {
+	data, err := os.ReadFile(abs)
+	if err != nil {
+		return "", err
+	}
+	var nb struct {
+		Cells []struct {
+			CellType string   `json:"cell_type"`
+			Source   []string `json:"source"`
+		} `json:"cells"`
+	}
+	if err := json.Unmarshal(data, &nb); err != nil {
+		return "", err
+	}
+	var out strings.Builder
+	for i, cell := range nb.Cells {
+		fmt.Fprintf(&out, "# Cell %d (%s)\n", i+1, cell.CellType)
+		out.WriteString(strings.Join(cell.Source, ""))
+		if !strings.HasSuffix(out.String(), "\n") {
+			out.WriteByte('\n')
+		}
+	}
+	return strings.TrimSpace(out.String()), nil
+}
+
+func readPDF(abs string) (string, error) {
+	bin, err := exec.LookPath("pdftotext")
+	if err != nil {
+		return "", errors.New("pdftotext is required to read PDF files")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, abs, "-")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return string(out), err
+	}
+	return string(out), nil
+}
+
+func isSQLitePath(path string) bool {
+	lower := strings.ToLower(path)
+	return strings.HasSuffix(lower, ".db") || strings.HasSuffix(lower, ".sqlite") || strings.HasSuffix(lower, ".sqlite3")
+}
+
+func splitSQLiteTarget(path string) (string, string, bool) {
+	lower := strings.ToLower(path)
+	for _, ext := range []string{".sqlite3", ".sqlite", ".db"} {
+		idx := strings.Index(lower, ext+":")
+		if idx < 0 {
+			continue
+		}
+		return path[:idx+len(ext)], strings.TrimPrefix(path[idx+len(ext):], ":"), true
+	}
+	return "", "", false
+}
+
+func readSQLite(ws *workspace.Workspace, dbPath, selector, query string) ([]string, []map[string]any, error) {
+	abs, err := ws.Resolve(dbPath, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	db, err := sql.Open("sqlite", abs)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer db.Close()
+	if strings.TrimSpace(query) != "" {
+		rows, err := querySQLite(db, query, 100)
+		return nil, rows, err
+	}
+	if strings.TrimSpace(selector) == "" {
+		rows, err := querySQLite(db, `SELECT name FROM sqlite_master WHERE type='table' ORDER BY name`, 200)
+		if err != nil {
+			return nil, nil, err
+		}
+		tables := make([]string, 0, len(rows))
+		for _, row := range rows {
+			if name, ok := row["name"].(string); ok {
+				tables = append(tables, name)
+			}
+		}
+		return tables, nil, nil
+	}
+	parts := strings.Split(selector, ":")
+	table := parts[0]
+	if !safeIdent(table) {
+		return nil, nil, errors.New("invalid sqlite table name")
+	}
+	sqlQuery := fmt.Sprintf("SELECT * FROM %s LIMIT 100", quoteIdent(table))
+	if len(parts) > 1 && strings.TrimSpace(parts[1]) != "" {
+		id, err := strconv.ParseInt(parts[1], 10, 64)
+		if err != nil {
+			return nil, nil, errors.New("sqlite row selector must be numeric rowid")
+		}
+		sqlQuery = fmt.Sprintf("SELECT * FROM %s WHERE rowid = %d LIMIT 1", quoteIdent(table), id)
+	}
+	rows, err := querySQLite(db, sqlQuery, 100)
+	return nil, rows, err
+}
+
+func writeSQLite(ws *workspace.Workspace, dbPath, selector, content string) (int64, error) {
+	abs, err := ws.Resolve(dbPath, false)
+	if err != nil {
+		return 0, err
+	}
+	parts := strings.Split(selector, ":")
+	if len(parts) < 1 || strings.TrimSpace(parts[0]) == "" {
+		return 0, errors.New("sqlite write path must include table")
+	}
+	table := parts[0]
+	if !safeIdent(table) {
+		return 0, errors.New("invalid sqlite table name")
+	}
+	var values map[string]any
+	if err := json.Unmarshal([]byte(content), &values); err != nil {
+		return 0, errors.New("sqlite write content must be a JSON object")
+	}
+	if len(values) == 0 {
+		return 0, errors.New("sqlite write content cannot be empty")
+	}
+	db, err := sql.Open("sqlite", abs)
+	if err != nil {
+		return 0, err
+	}
+	defer db.Close()
+	columns := make([]string, 0, len(values))
+	args := make([]any, 0, len(values))
+	for key, value := range values {
+		if !safeIdent(key) {
+			return 0, fmt.Errorf("invalid sqlite column name %q", key)
+		}
+		columns = append(columns, key)
+		args = append(args, value)
+	}
+	sort.Strings(columns)
+	args = args[:0]
+	for _, key := range columns {
+		args = append(args, values[key])
+	}
+	if len(parts) > 1 && strings.TrimSpace(parts[1]) != "" {
+		id, err := strconv.ParseInt(parts[1], 10, 64)
+		if err != nil {
+			return 0, errors.New("sqlite row selector must be numeric rowid")
+		}
+		sets := make([]string, 0, len(columns))
+		for _, col := range columns {
+			sets = append(sets, quoteIdent(col)+" = ?")
+		}
+		args = append(args, id)
+		res, err := db.Exec(fmt.Sprintf("UPDATE %s SET %s WHERE rowid = ?", quoteIdent(table), strings.Join(sets, ", ")), args...)
+		if err != nil {
+			return 0, err
+		}
+		return res.RowsAffected()
+	}
+	placeholders := strings.TrimRight(strings.Repeat("?,", len(columns)), ",")
+	quoted := make([]string, len(columns))
+	for i, col := range columns {
+		quoted[i] = quoteIdent(col)
+	}
+	res, err := db.Exec(fmt.Sprintf("INSERT INTO %s (%s) VALUES (%s)", quoteIdent(table), strings.Join(quoted, ", "), placeholders), args...)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+func querySQLite(db *sql.DB, query string, limit int) ([]map[string]any, error) {
+	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(query)), "select") {
+		return nil, errors.New("only SELECT queries are supported")
+	}
+	rows, err := db.Query(query)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	cols, err := rows.Columns()
+	if err != nil {
+		return nil, err
+	}
+	var result []map[string]any
+	for rows.Next() {
+		if len(result) >= limit {
+			break
+		}
+		vals := make([]any, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range vals {
+			ptrs[i] = &vals[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			return nil, err
+		}
+		row := map[string]any{}
+		for i, col := range cols {
+			switch v := vals[i].(type) {
+			case []byte:
+				row[col] = string(v)
+			default:
+				row[col] = v
+			}
+		}
+		result = append(result, row)
+	}
+	return result, rows.Err()
+}
+
+func safeIdent(value string) bool {
+	if value == "" {
+		return false
+	}
+	for i, r := range value {
+		if !(r == '_' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || (i > 0 && r >= '0' && r <= '9')) {
+			return false
+		}
+	}
+	return true
+}
+
+func quoteIdent(value string) string { return `"` + strings.ReplaceAll(value, `"`, `""`) + `"` }
+
+func (r *Registry) currentTodoSummary(ctx context.Context, cwd string) (string, error) {
+	scope, err := r.todoScope(ctx, cwd)
+	if err != nil {
+		return "", err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	state, err := r.loadTodoStateLocked(ctx, scope.ID)
+	if err != nil {
+		return "", err
+	}
+	return formatTodos(cloneTodos(state.todos)), nil
+}
+
+func writeSection(b *strings.Builder, title string, items []string) {
+	b.WriteString("## ")
+	b.WriteString(title)
+	b.WriteString("\n")
+	for _, item := range items {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		for i, line := range strings.Split(item, "\n") {
+			line = strings.TrimRight(line, " \t")
+			if i == 0 {
+				b.WriteString("- ")
+			} else {
+				b.WriteString("  ")
+			}
+			b.WriteString(line)
+			b.WriteByte('\n')
+		}
+	}
+	b.WriteByte('\n')
+}
+
+func defaultList(values []string, fallback string) []string {
+	out := make([]string, 0, len(values))
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			out = append(out, value)
+		}
+	}
+	if len(out) == 0 {
+		return []string{fallback}
+	}
+	return out
+}
+
+func maxOrDefault(value, fallback int) int {
+	if value <= 0 {
+		return fallback
+	}
+	if value < 200 {
+		return 200
+	}
+	return value
+}
+
+func limitMarkdown(value string, maxChars int) (string, bool) {
+	if len(value) <= maxChars {
+		return value, false
+	}
+	suffix := "\n... truncated ...\n"
+	if maxChars <= len(suffix) {
+		return value[:maxChars], true
+	}
+	return value[:maxChars-len(suffix)] + suffix, true
+}
+
+func emptyAs(value, fallback string) string {
+	if strings.TrimSpace(value) == "" {
+		return fallback
+	}
+	return value
+}
+
+func runGit(ctx context.Context, cwd string, args ...string) (string, []string) {
+	bin, err := exec.LookPath("git")
+	if err != nil {
+		return "", []string{"git executable not found"}
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	probe := exec.CommandContext(ctx, bin, "rev-parse", "--is-inside-work-tree")
+	probe.Dir = cwd
+	if out, err := probe.CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "true" {
+		return "", []string{"not a git repository"}
+	}
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Dir = cwd
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return string(out), []string{fmt.Sprintf("git %s failed: %v", strings.Join(args, " "), err)}
+	}
+	return string(out), nil
+}
+
+func runAstGrep(cwd string, args ...string) (string, error) {
+	bin, err := exec.LookPath("ast-grep")
+	if err != nil {
+		return "", errors.New("ast-grep executable is required for ast_grep and ast_edit")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Dir = cwd
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return string(out), fmt.Errorf("ast-grep failed: %w: %s", err, string(out))
+	}
+	return string(out), nil
+}
+
+func cloneTodos(in []TodoPhase) []TodoPhase {
+	out := make([]TodoPhase, len(in))
+	for i, phase := range in {
+		out[i].Phase = phase.Phase
+		out[i].Items = append([]TodoItem(nil), phase.Items...)
+	}
+	return out
+}
+
+func normalizeTodoList(in []TodoSeed) ([]TodoPhase, error) {
+	if len(in) == 0 {
+		return nil, errors.New("todo init requires list")
+	}
+	out := make([]TodoPhase, 0, len(in))
+	seen := map[string]bool{}
+	for _, phase := range in {
+		name := strings.TrimSpace(phase.Phase)
+		if name == "" {
+			return nil, errors.New("todo phase name is required")
+		}
+		key := strings.ToLower(name)
+		if seen[key] {
+			return nil, fmt.Errorf("duplicate todo phase %q", name)
+		}
+		seen[key] = true
+		items := make([]TodoItem, 0, len(phase.Items))
+		for _, item := range phase.Items {
+			text := strings.TrimSpace(item)
+			if text == "" {
+				return nil, errors.New("todo item text is required")
+			}
+			items = append(items, TodoItem{Text: text, Status: "pending"})
+		}
+		out = append(out, TodoPhase{Phase: name, Items: items})
+	}
+	return out, nil
+}
+
+func todoAppend(phases []TodoPhase, phase string, items []string) ([]TodoPhase, error) {
+	phase = strings.TrimSpace(phase)
+	if phase == "" {
+		phase = "Todos"
+	}
+	if len(items) == 0 {
+		return nil, errors.New("todo append requires items")
+	}
+	idx := findPhase(phases, phase)
+	if idx < 0 {
+		phases = append(phases, TodoPhase{Phase: phase})
+		idx = len(phases) - 1
+	}
+	for _, item := range items {
+		text := strings.TrimSpace(item)
+		if text == "" {
+			return nil, errors.New("todo append item cannot be empty")
+		}
+		phases[idx].Items = append(phases[idx].Items, TodoItem{Text: text, Status: "pending"})
+	}
+	return phases, nil
+}
+
+func todoSet(phases []TodoPhase, phase, task, status string, wholePhase bool) error {
+	pi, ti, err := findTodo(phases, phase, task, wholePhase)
+	if err != nil {
+		return err
+	}
+	if wholePhase {
+		for i := range phases[pi].Items {
+			phases[pi].Items[i].Status = status
+		}
+		return nil
+	}
+	phases[pi].Items[ti].Status = status
+	return nil
+}
+
+func todoDone(phases []TodoPhase, phase, task string) ([]string, error) {
+	pi, ti, err := findTodo(phases, phase, task, task == "")
+	if err != nil {
+		return nil, err
+	}
+	var completed []string
+	if task == "" {
+		for i := range phases[pi].Items {
+			if phases[pi].Items[i].Status != "completed" {
+				completed = append(completed, phases[pi].Items[i].Text)
+			}
+			phases[pi].Items[i].Status = "completed"
+		}
+		return completed, nil
+	}
+	if phases[pi].Items[ti].Status != "completed" {
+		completed = append(completed, phases[pi].Items[ti].Text)
+	}
+	phases[pi].Items[ti].Status = "completed"
+	return completed, nil
+}
+
+func todoRemove(phases []TodoPhase, phase, task string) ([]TodoPhase, error) {
+	if strings.TrimSpace(phase) == "" && strings.TrimSpace(task) == "" {
+		return nil, nil
+	}
+	pi, ti, err := findTodo(phases, phase, task, task == "")
+	if err != nil {
+		return nil, err
+	}
+	if task == "" {
+		return append(phases[:pi], phases[pi+1:]...), nil
+	}
+	phases[pi].Items = append(phases[pi].Items[:ti], phases[pi].Items[ti+1:]...)
+	return phases, nil
+}
+
+func findPhase(phases []TodoPhase, phase string) int {
+	needle := strings.ToLower(strings.TrimSpace(phase))
+	for i, item := range phases {
+		if strings.ToLower(item.Phase) == needle {
+			return i
+		}
+	}
+	return -1
+}
+
+func findTodo(phases []TodoPhase, phase, task string, wholePhase bool) (int, int, error) {
+	pi := 0
+	if strings.TrimSpace(phase) != "" {
+		pi = findPhase(phases, phase)
+		if pi < 0 {
+			return 0, 0, fmt.Errorf("todo phase %q not found", phase)
+		}
+	} else if len(phases) == 0 {
+		return 0, 0, errors.New("todo list is empty")
+	}
+	if wholePhase {
+		return pi, -1, nil
+	}
+	needle := strings.ToLower(strings.TrimSpace(task))
+	if needle == "" {
+		return 0, 0, errors.New("todo task is required")
+	}
+	for i, item := range phases[pi].Items {
+		if strings.Contains(strings.ToLower(item.Text), needle) {
+			return pi, i, nil
+		}
+	}
+	return 0, 0, fmt.Errorf("todo task %q not found", task)
+}
+
+func formatTodos(phases []TodoPhase) string {
+	if len(phases) == 0 {
+		return "No todos."
+	}
+	var out strings.Builder
+	for _, phase := range phases {
+		fmt.Fprintf(&out, "%s\n", phase.Phase)
+		for _, item := range phase.Items {
+			mark := " "
+			if item.Status == "completed" {
+				mark = "x"
+			} else if item.Status == "in_progress" {
+				mark = ">"
+			} else if item.Status == "abandoned" {
+				mark = "-"
+			}
+			fmt.Fprintf(&out, "- [%s] %s\n", mark, item.Text)
+		}
+	}
+	return strings.TrimSpace(out.String())
 }
 
 func readTool(name, title, description string) mcp.ToolSpec {
-	return mcp.ToolSpec{
-		Name:        name,
-		Title:       title,
-		Description: description,
-		ReadOnly:    true,
-		Idempotent:  true,
-		OpenWorld:   false,
-	}
+	return mcp.ToolSpec{Name: name, Title: title, Description: description, ReadOnly: true, Idempotent: true, OpenWorld: false}
 }
 
 func localWriteTool(name, title, description string) mcp.ToolSpec {
-	return mcp.ToolSpec{
-		Name:        name,
-		Title:       title,
-		Description: description,
-		ReadOnly:    false,
-		Destructive: false,
-		Idempotent:  false,
-		OpenWorld:   false,
-	}
-}
-
-func destructiveTool(name, title, description string) mcp.ToolSpec {
-	return mcp.ToolSpec{
-		Name:        name,
-		Title:       title,
-		Description: description,
-		ReadOnly:    false,
-		Destructive: true,
-		Idempotent:  false,
-		OpenWorld:   false,
-	}
+	return mcp.ToolSpec{Name: name, Title: title, Description: description, ReadOnly: false, Destructive: false, Idempotent: false, OpenWorld: false}
 }
 
 func unrestrictedCommandTool(name, title, description string) mcp.ToolSpec {
-	return mcp.ToolSpec{
-		Name:        name,
-		Title:       title,
-		Description: description,
-		ReadOnly:    false,
-		Destructive: false,
-		Idempotent:  false,
-		OpenWorld:   true,
-	}
+	return mcp.ToolSpec{Name: name, Title: title, Description: description, ReadOnly: false, Destructive: false, Idempotent: false, OpenWorld: true}
 }
 
 func truncate(value string, max int) string {
@@ -659,5 +1739,5 @@ func truncateFlag(value string, max int) (string, bool) {
 	if len(value) <= max {
 		return value, false
 	}
-	return value[:max] + fmt.Sprintf("\n… truncated %d bytes", len(value)-max), true
+	return value[:max] + fmt.Sprintf("\n... truncated %d bytes", len(value)-max), true
 }

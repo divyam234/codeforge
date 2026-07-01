@@ -1,15 +1,26 @@
 package process
 
 import (
+	"os/exec"
 	"runtime"
 	"strings"
 	"testing"
 	"time"
 )
 
+func testShell() string {
+	if shell, err := exec.LookPath("bash"); err == nil {
+		return shell
+	}
+	if shell, err := exec.LookPath("sh"); err == nil {
+		return shell
+	}
+	return "/bin/sh"
+}
+
 func newTestManager(t *testing.T, policy string, maxOutput int) *Manager {
 	t.Helper()
-	return NewManager(t.TempDir(), policy, map[string]struct{}{"printf": {}, "sh": {}}, "/bin/sh", 3, maxOutput, 2*time.Second)
+	return NewManager(t.TempDir(), policy, map[string]struct{}{"printf": {}, "sh": {}}, testShell(), 3, maxOutput, 2*time.Second)
 }
 
 func waitFinished(t *testing.T, m *Manager, id string) PollResult {

@@ -8,8 +8,10 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -28,6 +30,8 @@ type Server struct {
 	name         string
 	version      string
 	instructions string
+	logger       *slog.Logger
+	callSeq      atomic.Uint64
 	apiKey       string
 
 	mu    sync.RWMutex
@@ -65,6 +69,7 @@ func NewServer(name, version, instructions string, logger *slog.Logger) *Server 
 		name:         name,
 		version:      version,
 		instructions: instructions,
+		logger:       logger,
 		sdk: sdkmcp.NewServer(
 			&sdkmcp.Implementation{Name: name, Version: version},
 			&sdkmcp.ServerOptions{Instructions: instructions, Logger: logger},
@@ -112,7 +117,9 @@ func AddTool[In, Out any](s *Server, spec ToolSpec, handler func(context.Context
 	}
 
 	sdkmcp.AddTool(s.sdk, tool, func(ctx context.Context, _ *sdkmcp.CallToolRequest, input In) (*sdkmcp.CallToolResult, Out, error) {
-		output, err := handler(ctx, input)
+		output, err := logToolCall(ctx, s, spec.Name, "mcp", input, -1, func() (Out, error) {
+			return handler(ctx, input)
+		})
 		return nil, output, err
 	})
 
@@ -132,9 +139,83 @@ func AddTool[In, Out any](s *Server, spec ToolSpec, handler func(context.Context
 					return nil, fmt.Errorf("decode request body: %w", err)
 				}
 			}
-			return handler(ctx, input)
+			return logToolCall(ctx, s, spec.Name, "rest", input, len(raw), func() (Out, error) {
+				return handler(ctx, input)
+			})
 		},
 	}
+}
+
+func logToolCall[Out any](ctx context.Context, s *Server, name, transport string, input any, inputBytes int, call func() (Out, error)) (Out, error) {
+	callID := s.callSeq.Add(1)
+	attrs := []any{
+		"call_id", callID,
+		"tool", name,
+		"transport", transport,
+	}
+	if inputBytes >= 0 {
+		attrs = append(attrs, "input_bytes", inputBytes)
+	}
+	attrs = append(attrs, toolInputAttrs(input)...)
+	s.logger.InfoContext(ctx, "tool call start", attrs...)
+	start := time.Now()
+	output, err := call()
+	duration := time.Since(start)
+	endAttrs := []any{
+		"call_id", callID,
+		"tool", name,
+		"transport", transport,
+		"duration_ms", duration.Milliseconds(),
+	}
+	if size, ok := jsonSize(output); ok && err == nil {
+		endAttrs = append(endAttrs, "output_bytes", size)
+	}
+	if err != nil {
+		endAttrs = append(endAttrs, "status", "error", "error", err.Error())
+		s.logger.WarnContext(ctx, "tool call end", endAttrs...)
+		return output, err
+	}
+	endAttrs = append(endAttrs, "status", "ok")
+	s.logger.InfoContext(ctx, "tool call end", endAttrs...)
+	return output, nil
+}
+
+func toolInputAttrs(input any) []any {
+	data, err := json.Marshal(input)
+	if err != nil || len(data) == 0 || string(data) == "{}" || string(data) == "null" {
+		return nil
+	}
+	var object map[string]any
+	if err := json.Unmarshal(data, &object); err != nil || len(object) == 0 {
+		return []any{"input_bytes", len(data)}
+	}
+	keys := make([]string, 0, len(object))
+	for key := range object {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	attrs := []any{"input_keys", keys}
+	for _, key := range []string{"cwd", "action", "op", "path", "file", "phase"} {
+		if value, ok := object[key].(string); ok && strings.TrimSpace(value) != "" {
+			attrs = append(attrs, "input_"+key, truncateLogValue(value, 200))
+		}
+	}
+	return attrs
+}
+
+func jsonSize(value any) (int, bool) {
+	data, err := json.Marshal(value)
+	if err != nil {
+		return 0, false
+	}
+	return len(data), true
+}
+
+func truncateLogValue(value string, max int) string {
+	if len(value) <= max {
+		return value
+	}
+	return value[:max] + "..."
 }
 
 func (s *Server) Run(ctx context.Context) error {
@@ -308,8 +389,10 @@ func (s *Server) openAPI(serverURL string) map[string]any {
 	for name, entry := range s.tools {
 		inputSchema := cloneSchema(entry.inputSchema)
 		trimSchemaDescriptions(inputSchema)
+		ensureSchemaProperties(inputSchema)
 		outputSchema := cloneSchema(entry.outputSchema)
 		trimSchemaDescriptions(outputSchema)
+		ensureSchemaProperties(outputSchema)
 		operation := map[string]any{
 			"operationId":              name,
 			"summary":                  truncateString(entry.spec.Title, maxOpenAPIDescription),
@@ -343,6 +426,7 @@ func (s *Server) openAPI(serverURL string) map[string]any {
 		},
 		"paths": paths,
 		"components": map[string]any{
+			"schemas": map[string]any{},
 			"securitySchemes": map[string]any{
 				"bearerAuth": map[string]any{
 					"type":         "http",
@@ -399,6 +483,15 @@ func forwardedProto(header string) string {
 		}
 	}
 	return ""
+}
+
+func ensureSchemaProperties(s *jsonschema.Schema) {
+	if s == nil {
+		return
+	}
+	if s.Properties == nil {
+		s.Properties = map[string]*jsonschema.Schema{}
+	}
 }
 
 func cloneSchema(schema *jsonschema.Schema) *jsonschema.Schema {

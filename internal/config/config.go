@@ -1,10 +1,10 @@
 package config
 
 import (
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -15,7 +15,6 @@ import (
 type Config struct {
 	WorkspaceRoot         string
 	StateDir              string
-	ActiveProject         string
 	CommandPolicy         string
 	AllowedCommands       map[string]struct{}
 	Shell                 string
@@ -65,7 +64,7 @@ func Load() (Config, error) {
 
 	stateDir := strings.TrimSpace(os.Getenv("CODEFORGE_STATE_DIR"))
 	if stateDir == "" {
-		stateDir, err = defaultStateDir(root)
+		stateDir, err = defaultStateDir()
 		if err != nil {
 			return Config{}, err
 		}
@@ -79,7 +78,6 @@ func Load() (Config, error) {
 	return Config{
 		WorkspaceRoot:         root,
 		StateDir:              stateDir,
-		ActiveProject:         strings.TrimSpace(os.Getenv("CODEFORGE_ACTIVE_PROJECT")),
 		CommandPolicy:         policy,
 		AllowedCommands:       commandSet(env("CODEFORGE_ALLOWED_COMMANDS", "go,git,rg,gofmt,goimports,golangci-lint,staticcheck,make,just,cargo,rustc,npm,npx,pnpm,yarn,node,python,python3,pytest")),
 		Shell:                 env("CODEFORGE_SHELL", defaultShell()),
@@ -99,6 +97,12 @@ func Load() (Config, error) {
 func defaultShell() string {
 	if runtime.GOOS == "windows" {
 		return "cmd.exe"
+	}
+	if shell, err := exec.LookPath("bash"); err == nil {
+		return shell
+	}
+	if shell, err := exec.LookPath("sh"); err == nil {
+		return shell
 	}
 	return "/bin/bash"
 }
@@ -152,19 +156,17 @@ func commandSet(value string) map[string]struct{} {
 	return result
 }
 
-func defaultStateDir(workspaceRoot string) (string, error) {
-	sum := sha256.Sum256([]byte(workspaceRoot))
-	workspaceID := fmt.Sprintf("%x", sum[:8])
+func defaultStateDir() (string, error) {
 	if base := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); base != "" {
-		return filepath.Join(base, "codeforge-mcp", workspaceID), nil
+		return filepath.Join(base, "codeforge-mcp"), nil
 	}
 	home, err := os.UserHomeDir()
 	if err == nil && home != "" {
-		return filepath.Join(home, ".local", "state", "codeforge-mcp", workspaceID), nil
+		return filepath.Join(home, ".local", "state", "codeforge-mcp"), nil
 	}
 	base, err := os.UserConfigDir()
 	if err != nil {
 		return "", fmt.Errorf("resolve default state directory: %w", err)
 	}
-	return filepath.Join(base, "codeforge-mcp", "state", workspaceID), nil
+	return filepath.Join(base, "codeforge-mcp", "state"), nil
 }

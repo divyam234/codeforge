@@ -1,6 +1,7 @@
 package config
 
 import (
+	"path/filepath"
 	"runtime"
 	"testing"
 	"time"
@@ -9,7 +10,6 @@ import (
 func TestLoadStdioConfiguration(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("CODEFORGE_WORKSPACE_ROOT", root)
-	t.Setenv("CODEFORGE_ACTIVE_PROJECT", "demo")
 	stateDir := t.TempDir()
 	t.Setenv("CODEFORGE_STATE_DIR", stateDir)
 	t.Setenv("CODEFORGE_COMMAND_POLICY", "unrestricted")
@@ -19,7 +19,7 @@ func TestLoadStdioConfiguration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.WorkspaceRoot != root || cfg.StateDir != stateDir || cfg.ActiveProject != "demo" || cfg.CommandPolicy != "unrestricted" || !cfg.AllowDelete {
+	if cfg.WorkspaceRoot != root || cfg.StateDir != stateDir || cfg.CommandPolicy != "unrestricted" || !cfg.AllowDelete {
 		t.Fatalf("unexpected config: %+v", cfg)
 	}
 	if cfg.ForegroundYield != 2500*time.Millisecond {
@@ -49,7 +49,7 @@ func TestLoadRejectsExcessiveForegroundYield(t *testing.T) {
 	}
 }
 
-func TestLoadDerivesStableDefaultStateDirectory(t *testing.T) {
+func TestLoadDerivesGlobalDefaultStateDirectory(t *testing.T) {
 	root := t.TempDir()
 	home := t.TempDir()
 	t.Setenv("CODEFORGE_WORKSPACE_ROOT", root)
@@ -63,7 +63,14 @@ func TestLoadDerivesStableDefaultStateDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if first.StateDir != second.StateDir || first.StateDir == home {
-		t.Fatalf("unexpected derived state directory: %q %q", first.StateDir, second.StateDir)
+	otherRoot := t.TempDir()
+	t.Setenv("CODEFORGE_WORKSPACE_ROOT", otherRoot)
+	third, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(home, "codeforge-mcp")
+	if first.StateDir != want || second.StateDir != want || third.StateDir != want {
+		t.Fatalf("unexpected derived state directory: %q %q %q, want %q", first.StateDir, second.StateDir, third.StateDir, want)
 	}
 }

@@ -34,7 +34,7 @@ type Manager struct {
 type StartRequest struct {
 	Command        string            `json:"command,omitempty" jsonschema:"Shell command string. Use only when shell features are needed."`
 	Argv           []string          `json:"argv,omitempty" jsonschema:"Executable and arguments. Prefer this for simple commands."`
-	CWD            string            `json:"cwd,omitempty" jsonschema:"Working directory relative to the active project."`
+	CWD            string            `json:"cwd,omitempty" jsonschema:"Working directory relative to the command base directory."`
 	Environment    map[string]string `json:"environment,omitempty" jsonschema:"Additional environment variables for this command."`
 	TimeoutSeconds int               `json:"timeout_seconds,omitempty" jsonschema:"Hard timeout in seconds, up to 3600."`
 	BaseDir        string            `json:"-"`
@@ -466,7 +466,7 @@ func (m *Manager) resolveCWD(base, rel string) (string, error) {
 		return base, nil
 	}
 	if filepath.IsAbs(rel) {
-		return "", errors.New("cwd must be relative to active project")
+		return "", errors.New("cwd must be relative to the command base directory")
 	}
 	candidate := filepath.Join(base, filepath.Clean(rel))
 	resolved, err := filepath.EvalSymlinks(candidate)
@@ -474,7 +474,7 @@ func (m *Manager) resolveCWD(base, rel string) (string, error) {
 		return "", err
 	}
 	if !within(base, resolved) {
-		return "", errors.New("cwd escapes active project")
+		return "", errors.New("cwd escapes command base directory")
 	}
 	info, err := os.Stat(resolved)
 	if err != nil || !info.IsDir() {
