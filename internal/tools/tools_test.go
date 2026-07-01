@@ -239,11 +239,174 @@ func TestCWDScopedReadWriteEditFindAndSearch(t *testing.T) {
 	}
 }
 
+func TestWorkspaceLoadsAgentsInstructionsInScopeOrder(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	registry, root := testRegistry(t)
+	repo := filepath.Join(root, "repo")
+	for _, dir := range []string{repo, filepath.Join(repo, "pkg", "api")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmd := exec.Command("git", "init")
+	cmd.Dir = repo
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init failed: %v: %s", err, out)
+	}
+	for path, content := range map[string]string{
+		filepath.Join(root, "AGENTS.md"):               "workspace instructions",
+		filepath.Join(repo, "AGENTS.md"):               "repo instructions",
+		filepath.Join(repo, "pkg", "AGENTS.md"):        "pkg instructions",
+		filepath.Join(repo, "pkg", "api", "AGENTS.md"): "api instructions",
+	} {
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	session := connectRegistry(t, registry)
+	out := call(t, session, "workspace", map[string]any{"cwd": "repo/pkg/api", "action": "instructions"}).StructuredContent.(map[string]any)
+	instructions := out["instructions"].([]any)
+	if len(instructions) != 4 {
+		t.Fatalf("instruction count = %d: %#v", len(instructions), out)
+	}
+	want := []string{"workspace instructions", "repo instructions", "pkg instructions", "api instructions"}
+	for i, item := range instructions {
+		got := item.(map[string]any)["content"].(string)
+		if got != want[i] {
+			t.Fatalf("instruction[%d] = %q, want %q; %#v", i, got, want[i], instructions)
+		}
+	}
+}
+
+func TestWorkspaceLoadsGlobalAndRepoSkills(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	registry, root := testRegistry(t)
+	repo := filepath.Join(root, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("git", "init")
+	cmd.Dir = repo
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init failed: %v: %s", err, out)
+	}
+	writeSkill := func(path, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeSkill(filepath.Join(home, ".agents", "skills", "simplify", "SKILL.md"), "---\nname: simplify\ndescription: Global simplify\ntriggers:\n  - readability\n---\nGlobal content")
+	writeSkill(filepath.Join(home, ".agents", "skills", "review", "SKILL.md"), "# Review skill\nGlobal review")
+	writeSkill(filepath.Join(repo, ".agents", "skills", "simplify", "SKILL.md"), "---\nname: simplify\ndescription: Repo simplify\n---\nRepo content")
+
+	session := connectRegistry(t, registry)
+	listed := call(t, session, "workspace", map[string]any{"cwd": "repo", "action": "skills"}).StructuredContent.(map[string]any)
+	skills := listed["skills"].([]any)
+	if len(skills) != 2 {
+		t.Fatalf("skill count = %d: %#v", len(skills), listed)
+	}
+	byName := map[string]map[string]any{}
+	for _, skill := range skills {
+		value := skill.(map[string]any)
+		byName[value["name"].(string)] = value
+	}
+	if byName["simplify"]["source"] != "repo" || byName["simplify"]["overrides"] != "global" || byName["simplify"]["description"] != "Repo simplify" {
+		t.Fatalf("repo skill did not override global: %#v", byName["simplify"])
+	}
+	if byName["review"]["source"] != "global" || byName["review"]["description"] != "Review skill" {
+		t.Fatalf("global skill missing: %#v", byName["review"])
+	}
+
+	loaded := call(t, session, "workspace", map[string]any{"cwd": "repo", "action": "skill", "name": "simplify"}).StructuredContent.(map[string]any)
+	skill := loaded["skill"].(map[string]any)
+	if skill["source"] != "repo" || !strings.Contains(skill["content"].(string), "Repo content") || strings.Contains(skill["content"].(string), "Global content") {
+		t.Fatalf("loaded wrong skill: %#v", skill)
+	}
+	callError(t, session, "workspace", map[string]any{"cwd": "repo", "action": "skill", "name": "missing"})
+}
+
+func TestWorkspaceBootstrapReturnsInstructionsAndSkillSummaries(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	registry, root := testRegistry(t)
+	repo := filepath.Join(root, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("git", "init")
+	cmd.Dir = repo
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init failed: %v: %s", err, out)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "AGENTS.md"), []byte("repo agent instructions"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	skillPath := filepath.Join(home, ".agents", "skills", "simplify", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(skillPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(skillPath, []byte("---\nname: simplify\ndescription: Simplify code\ntriggers:\n  - readability\n---\nFULL SKILL CONTENT"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	session := connectRegistry(t, registry)
+	boot := call(t, session, "workspace", map[string]any{"cwd": "repo", "action": "bootstrap"}).StructuredContent.(map[string]any)
+	instructions := boot["instructions"].([]any)
+	if len(instructions) != 1 || instructions[0].(map[string]any)["content"] != "repo agent instructions" {
+		t.Fatalf("bootstrap instructions missing: %#v", boot)
+	}
+	skills := boot["skills"].([]any)
+	if len(skills) != 1 {
+		t.Fatalf("bootstrap skills missing: %#v", boot)
+	}
+	skill := skills[0].(map[string]any)
+	if skill["name"] != "simplify" || skill["description"] != "Simplify code" {
+		t.Fatalf("unexpected bootstrap skill summary: %#v", skill)
+	}
+	if _, hasContent := skill["content"]; hasContent {
+		t.Fatalf("bootstrap should not include full skill content: %#v", skill)
+	}
+}
+
 func TestHarnessRejectsEscapingCWD(t *testing.T) {
 	registry, _ := testRegistry(t)
 	session := connectRegistry(t, registry)
 	callError(t, session, "read", map[string]any{"cwd": "..", "path": "."})
 	callError(t, session, "write", map[string]any{"path": "../escape", "content": "nope"})
+}
+
+func TestReadAllowsAbsolutePathsButMutationsStaySandboxed(t *testing.T) {
+	registry, _ := testRegistry(t)
+	session := connectRegistry(t, registry)
+	outside := t.TempDir()
+	filePath := filepath.Join(outside, "notes.md")
+	if err := os.WriteFile(filePath, []byte("# Outside\nread me\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	read := call(t, session, "read", map[string]any{"path": filePath, "mode": "plain"}).StructuredContent.(map[string]any)
+	if read["type"] != "file" || !strings.Contains(read["file"].(map[string]any)["content"].(string), "read me") {
+		t.Fatalf("absolute file read failed: %#v", read)
+	}
+	dir := call(t, session, "read", map[string]any{"path": outside, "depth": 1}).StructuredContent.(map[string]any)
+	if dir["type"] != "directory" || len(dir["entries"].([]any)) != 1 {
+		t.Fatalf("absolute directory read failed: %#v", dir)
+	}
+	callError(t, session, "write", map[string]any{"path": filepath.Join(outside, "write.md"), "content": "nope"})
+	callError(t, session, "edit", map[string]any{"path": filePath, "snapshot": "bad", "edits": []any{map[string]any{"mode": "replace", "start_line": 1, "start_hash": "bad", "replacement": "nope"}}})
 }
 
 func TestReadWriteArchiveSQLiteURLAndInternalTargets(t *testing.T) {
@@ -319,10 +482,86 @@ func TestTodoPhaseMutationsAreAtomic(t *testing.T) {
 	if len(done["completed_tasks"].([]any)) != 1 {
 		t.Fatalf("missing completed transition: %#v", done)
 	}
-	callError(t, session, "todo", map[string]any{"op": "done", "task": "missing"})
+	rejected := call(t, session, "todo", map[string]any{"op": "done", "task": "missing"}).StructuredContent.(map[string]any)
+	if rejected["applied"] != false || rejected["status"] != "rejected" || rejected["error"].(map[string]any)["code"] != "missing_task" {
+		t.Fatalf("missing task should be recoverable structured rejection: %#v", rejected)
+	}
 	view := call(t, session, "todo", map[string]any{"op": "view"}).StructuredContent.(map[string]any)
 	if !strings.Contains(view["summary"].(string), "Wire tools") || !strings.Contains(view["summary"].(string), "Run tests") {
 		t.Fatalf("todo state lost after failed mutation: %#v", view)
+	}
+}
+
+func TestTodoInitAutoMergesDuplicatePhasesAndReportsWarnings(t *testing.T) {
+	registry, _ := testRegistry(t)
+	session := connectRegistry(t, registry)
+	created := call(t, session, "todo", map[string]any{"op": "init", "list": []any{
+		map[string]any{"phase": "Implement", "items": []any{"Wire API", "Run tests"}},
+		map[string]any{"phase": "Implement", "items": []any{"Run tests", "Update docs"}},
+	}}).StructuredContent.(map[string]any)
+	if created["applied"] != true || created["status"] != "active" {
+		t.Fatalf("duplicate phase init should apply: %#v", created)
+	}
+	warnings := fmt.Sprint(created["warnings"])
+	if !strings.Contains(warnings, "merged duplicate phase") || !strings.Contains(warnings, "removed duplicate task") {
+		t.Fatalf("expected merge/dedupe warnings: %#v", created)
+	}
+	if !strings.Contains(created["summary"].(string), "Wire API") || !strings.Contains(created["summary"].(string), "Update docs") {
+		t.Fatalf("merged items missing: %#v", created)
+	}
+	if strings.Count(created["summary"].(string), "Run tests") != 1 {
+		t.Fatalf("duplicate task not deduped: %#v", created)
+	}
+}
+
+func TestTodoSetReplacesListWithOpenCodeStyleTodos(t *testing.T) {
+	registry, _ := testRegistry(t)
+	session := connectRegistry(t, registry)
+	set := call(t, session, "todo", map[string]any{"op": "set", "todos": []any{
+		map[string]any{"content": "Inspect todo design", "status": "in_progress", "priority": "high", "phase": "Inspect"},
+		map[string]any{"content": "Implement set op", "status": "pending", "priority": "medium", "phase": "Implement"},
+		map[string]any{"content": "Implement set op", "status": "pending", "priority": "medium", "phase": "Implement"},
+		map[string]any{"content": "Run tests", "status": "done", "priority": "low", "phase": "Validate"},
+	}}).StructuredContent.(map[string]any)
+	if set["applied"] != true || set["status"] != "active" {
+		t.Fatalf("todo set should apply: %#v", set)
+	}
+	if !strings.Contains(fmt.Sprint(set["warnings"]), "removed duplicate task") || !strings.Contains(fmt.Sprint(set["warnings"]), "normalized todo status done to completed") {
+		t.Fatalf("expected set warnings: %#v", set)
+	}
+	todos := set["todos"].([]any)
+	if len(todos) != 3 {
+		t.Fatalf("flat todo count = %d: %#v", len(todos), set)
+	}
+	first := todos[0].(map[string]any)
+	if first["content"] != "Inspect todo design" || first["status"] != "in_progress" || first["priority"] != "high" || first["phase"] != "Inspect" {
+		t.Fatalf("unexpected canonical todo: %#v", first)
+	}
+	if !strings.Contains(set["summary"].(string), "Validate") || !strings.Contains(set["summary"].(string), "Run tests") {
+		t.Fatalf("phase summary missing set todos: %#v", set)
+	}
+	set2 := call(t, session, "todo", map[string]any{"op": "set", "todos": []any{
+		map[string]any{"content": "Only task", "status": "pending", "priority": "low"},
+	}}).StructuredContent.(map[string]any)
+	if len(set2["todos"].([]any)) != 1 || !strings.Contains(set2["summary"].(string), "Only task") || strings.Contains(set2["summary"].(string), "Inspect todo design") {
+		t.Fatalf("todo set should replace list: %#v", set2)
+	}
+}
+
+func TestTodoValidationFailuresReturnModelGuidance(t *testing.T) {
+	registry, _ := testRegistry(t)
+	session := connectRegistry(t, registry)
+	invalid := call(t, session, "todo", map[string]any{"op": "wat"}).StructuredContent.(map[string]any)
+	if invalid["applied"] != false || invalid["status"] != "rejected" || invalid["error"].(map[string]any)["code"] != "invalid_op" {
+		t.Fatalf("invalid op should be structured rejection: %#v", invalid)
+	}
+	emptyItem := call(t, session, "todo", map[string]any{"op": "append", "items": []any{""}}).StructuredContent.(map[string]any)
+	if emptyItem["applied"] != false || emptyItem["error"].(map[string]any)["code"] != "empty_item" || emptyItem["error"].(map[string]any)["hint"] == "" {
+		t.Fatalf("empty item should include recoverable guidance: %#v", emptyItem)
+	}
+	badStatus := call(t, session, "todo", map[string]any{"op": "set", "todos": []any{map[string]any{"content": "Task", "status": "later", "priority": "high"}}}).StructuredContent.(map[string]any)
+	if badStatus["applied"] != false || badStatus["error"].(map[string]any)["code"] != "invalid_status" {
+		t.Fatalf("bad status should include recoverable guidance: %#v", badStatus)
 	}
 }
 

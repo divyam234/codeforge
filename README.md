@@ -26,7 +26,7 @@ CodeForge is cwd-scoped. Pass `cwd` explicitly when working in a subdirectory. T
 
 | Tool | Purpose |
 |---|---|
-| `workspace` | Inspect workspace root, resolved cwd, command policy, state DB, and workflow hints. |
+| `workspace` | Inspect workspace root, resolved cwd, command policy, state DB, AGENTS.md instructions, and `.agents` skills. |
 | `read` | Read files, directories, zip entries, SQLite tables/queries, notebooks, URLs, and `workspace://` paths. PDFs are supported when `pdftotext` is installed. |
 | `write` | Atomically create or replace a UTF-8 file, zip entry, or SQLite row. |
 | `edit` | Apply hash-anchored line edits against a `read` snapshot. |
@@ -39,6 +39,8 @@ CodeForge is cwd-scoped. Pass `cwd` explicitly when working in a subdirectory. T
 | `review` | Summarize git status, diff stat, todo state, validation evidence, and warnings before a final response. |
 | `lsp` | Inspect language-tooling status/capabilities and run CLI-backed diagnostics. |
 | `todo` | Maintain a repo/cwd-persisted ordered phase/task todo list with status, timestamps, and archive/clear lifecycle. |
+
+`todo` supports OpenCode-style full-list replacement with `op=set` and `todos=[{content,status,priority,phase}]`. It also returns structured recoverable errors for model-correctable input mistakes. Check `applied`; when it is `false`, use `error.code` and `error.hint` to retry. `todo op=init` automatically merges duplicate phases and reports warnings.
 | `bash` | Run a command in cwd; long commands are promoted to retained jobs. |
 | `job` | Start, poll, list, write stdin, cancel, or forget retained jobs. |
 
@@ -68,7 +70,22 @@ These annotations describe capabilities to the MCP client; command execution rem
 
 ## Cwd-Scoped Operation
 
-`CODEFORGE_WORKSPACE_ROOT` is the allowed workspace root. Relative `cwd` values resolve below that root. Absolute `cwd` values must also stay inside the root after symlink resolution.
+`CODEFORGE_WORKSPACE_ROOT` is the allowed workspace root. Relative `cwd` values resolve below that root. Absolute `cwd` values must also stay inside the root after symlink resolution. The `read` tool can inspect absolute file and directory paths outside the workspace; mutating tools such as `write`, `edit`, and `ast_edit` remain workspace-confined.
+
+`workspace` supports context-loading actions:
+
+- `action=info`: workspace root, resolved cwd, policies, and workflows.
+- `action=bootstrap`: load applicable `AGENTS.md` files plus skill summaries/triggers in one startup call.
+- `action=instructions`: load applicable `AGENTS.md` files from workspace/repo/ancestor directories in broad-to-specific order.
+- `action=skills`: list global and repo-local skills.
+- `action=skill name=<skill>`: load one skill in full.
+
+Skills use the `.agents` convention:
+
+- Global: `$HOME/.agents/skills/<name>/SKILL.md`
+- Repo-local: `<repo>/.agents/skills/<name>/SKILL.md`
+
+Repo-local skills override global skills with the same name. Skills are markdown instructions only; CodeForge does not execute skill hooks.
 
 Example file read:
 

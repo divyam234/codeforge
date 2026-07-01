@@ -56,6 +56,24 @@ type todoState struct {
 	updated time.Time
 }
 
+type todoValidationError struct {
+	code        string
+	message     string
+	field       string
+	hint        string
+	suggestions []TodoInput
+}
+
+func (e todoValidationError) Error() string { return e.message }
+
+func asTodoValidationError(err error) (todoValidationError, bool) {
+	var validation todoValidationError
+	if errors.As(err, &validation) {
+		return validation, true
+	}
+	return todoValidationError{}, false
+}
+
 type NoInput struct{}
 
 type CWDInput struct {
@@ -64,18 +82,45 @@ type CWDInput struct {
 
 type WorkspaceInput struct {
 	CWDInput
-	Action string `json:"action,omitempty" jsonschema:"Workspace action. Currently only info is supported; defaults to info."`
+	Action string `json:"action,omitempty" jsonschema:"Workspace action: info, bootstrap, instructions, skills, or skill. Defaults to info."`
+	Name   string `json:"name,omitempty" jsonschema:"Skill name for action=skill."`
 }
 
 type WorkspaceOutput struct {
-	WorkspaceRoot   string   `json:"workspace_root"`
-	CWD             string   `json:"cwd"`
-	CommandPolicy   string   `json:"command_policy"`
-	AllowedCommands []string `json:"allowed_commands,omitempty"`
-	StateDB         string   `json:"state_db,omitempty"`
-	DeleteEnabled   bool     `json:"delete_enabled"`
-	EditingWorkflow string   `json:"editing_workflow"`
-	CommandWorkflow string   `json:"command_workflow"`
+	WorkspaceRoot   string            `json:"workspace_root"`
+	CWD             string            `json:"cwd"`
+	CommandPolicy   string            `json:"command_policy,omitempty"`
+	AllowedCommands []string          `json:"allowed_commands,omitempty"`
+	StateDB         string            `json:"state_db,omitempty"`
+	DeleteEnabled   bool              `json:"delete_enabled,omitempty"`
+	EditingWorkflow string            `json:"editing_workflow,omitempty"`
+	CommandWorkflow string            `json:"command_workflow,omitempty"`
+	Instructions    []InstructionFile `json:"instructions,omitempty"`
+	Skills          []SkillSummary    `json:"skills,omitempty"`
+	Skill           *SkillDetail      `json:"skill,omitempty"`
+	Warnings        []string          `json:"warnings,omitempty"`
+}
+
+type InstructionFile struct {
+	Path    string `json:"path"`
+	Scope   string `json:"scope"`
+	Content string `json:"content"`
+	Bytes   int    `json:"bytes"`
+}
+
+type SkillSummary struct {
+	Name        string   `json:"name"`
+	Description string   `json:"description,omitempty"`
+	Triggers    []string `json:"triggers,omitempty"`
+	Source      string   `json:"source"`
+	Path        string   `json:"path"`
+	Overrides   string   `json:"overrides,omitempty"`
+}
+
+type SkillDetail struct {
+	SkillSummary
+	Content string `json:"content"`
+	Bytes   int    `json:"bytes"`
 }
 
 type ReadInput struct {
@@ -150,11 +195,19 @@ type AstEditOutput struct {
 
 type TodoInput struct {
 	CWDInput
-	Op    string     `json:"op" jsonschema:"Todo operation: init, view, start, done, drop, rm, append, archive."`
+	Op    string     `json:"op" jsonschema:"Todo operation: set, init, view, start, done, drop, rm, append, archive."`
+	Todos []TodoSet  `json:"todos,omitempty" jsonschema:"Full replacement todo list for op=set."`
 	List  []TodoSeed `json:"list,omitempty"`
 	Phase string     `json:"phase,omitempty"`
 	Task  string     `json:"task,omitempty"`
 	Items []string   `json:"items,omitempty"`
+}
+
+type TodoSet struct {
+	Content  string `json:"content" jsonschema:"Brief description of the task."`
+	Status   string `json:"status" jsonschema:"Task status: pending, in_progress, completed, cancelled, or abandoned."`
+	Priority string `json:"priority,omitempty" jsonschema:"Priority: high, medium, or low."`
+	Phase    string `json:"phase,omitempty" jsonschema:"Optional phase/group. Defaults to Todos."`
 }
 
 type TodoSeed struct {
@@ -168,20 +221,34 @@ type TodoPhase struct {
 }
 
 type TodoItem struct {
-	Text   string `json:"text"`
-	Status string `json:"status"`
+	Text     string `json:"text"`
+	Status   string `json:"status"`
+	Priority string `json:"priority,omitempty"`
 }
 
 type TodoOutput struct {
 	Op             string      `json:"op"`
 	Status         string      `json:"status"`
+	Applied        bool        `json:"applied"`
 	Phases         []TodoPhase `json:"phases"`
+	Todos          []TodoSet   `json:"todos,omitempty"`
 	CompletedTasks []string    `json:"completed_tasks,omitempty"`
+	Warnings       []string    `json:"warnings,omitempty"`
+	Error          *TodoError  `json:"error,omitempty"`
+	SuggestedCalls []TodoInput `json:"suggested_calls,omitempty"`
 	CreatedAt      string      `json:"created_at,omitempty"`
 	UpdatedAt      string      `json:"updated_at,omitempty"`
 	AgeSeconds     int64       `json:"age_seconds,omitempty"`
 	Stale          bool        `json:"stale"`
 	Summary        string      `json:"summary"`
+}
+
+type TodoError struct {
+	Code        string `json:"code"`
+	Message     string `json:"message"`
+	Field       string `json:"field,omitempty"`
+	Hint        string `json:"hint,omitempty"`
+	Recoverable bool   `json:"recoverable"`
 }
 
 type EditInput struct {
@@ -323,7 +390,7 @@ type LSPInput struct {
 }
 
 func (r *Registry) Register(server *mcp.Server) {
-	mcp.AddTool(server, readTool("workspace", "Workspace information", "Inspect the configured workspace root, resolved cwd, command policy, and harness workflows."), r.workspaceInfo)
+	mcp.AddTool(server, readTool("workspace", "Workspace information", "Inspect workspace info and bootstrap AGENTS.md instructions plus available .agents skills."), r.workspaceInfo)
 	mcp.AddTool(server, readTool("read", "Read path", "Read a UTF-8 text file with hashline anchors or list a directory tree from cwd."), r.read)
 	mcp.AddTool(server, localWriteTool("write", "Write file", "Atomically create or replace a UTF-8 file relative to cwd."), r.write)
 	mcp.AddTool(server, localWriteTool("edit", "Hash-anchored edit", "Atomically apply stale-safe line edits against one read snapshot."), r.edit)
@@ -340,25 +407,57 @@ func (r *Registry) Register(server *mcp.Server) {
 	mcp.AddTool(server, unrestrictedCommandTool("job", "Manage jobs", "Start, poll, list, write stdin, cancel, or forget retained background jobs."), r.job)
 }
 
-func (r *Registry) workspaceInfo(_ context.Context, input WorkspaceInput) (WorkspaceOutput, error) {
+func (r *Registry) workspaceInfo(ctx context.Context, input WorkspaceInput) (WorkspaceOutput, error) {
 	ws, err := r.workspace(input.CWD)
 	if err != nil {
 		return WorkspaceOutput{}, err
 	}
-	if input.Action != "" && input.Action != "info" {
-		return WorkspaceOutput{}, errors.New("workspace action must be info")
+	action := strings.ToLower(strings.TrimSpace(input.Action))
+	if action == "" {
+		action = "info"
 	}
 	value := WorkspaceOutput{
-		WorkspaceRoot:   r.root(),
-		CWD:             ws.Root,
-		CommandPolicy:   r.Processes.Policy(),
-		StateDB:         r.stateDB(),
-		DeleteEnabled:   ws.AllowDelete,
-		EditingWorkflow: "read(mode=hashline) -> edit(snapshot + line hashes); use write for new files or full rewrites",
-		CommandWorkflow: "bash for normal commands; job start only for servers, watchers, interactive programs, or known long jobs",
+		WorkspaceRoot: r.root(),
+		CWD:           ws.Root,
 	}
-	if r.Processes.Policy() == "allowlist" {
-		value.AllowedCommands = r.Processes.AllowedCommands()
+	switch action {
+	case "info":
+		value.CommandPolicy = r.Processes.Policy()
+		value.StateDB = r.stateDB()
+		value.DeleteEnabled = ws.AllowDelete
+		value.EditingWorkflow = "read(mode=hashline) -> edit(snapshot + line hashes); use write for new files or full rewrites"
+		value.CommandWorkflow = "bash for normal commands; job start only for servers, watchers, interactive programs, or known long jobs"
+		if r.Processes.Policy() == "allowlist" {
+			value.AllowedCommands = r.Processes.AllowedCommands()
+		}
+	case "bootstrap":
+		value.Instructions, value.Warnings, err = r.instructionFiles(ctx, ws.Root)
+		if err != nil {
+			return WorkspaceOutput{}, err
+		}
+		var skillWarnings []string
+		value.Skills, skillWarnings, err = r.discoverSkills(ctx, ws.Root)
+		value.Warnings = append(value.Warnings, skillWarnings...)
+		if err != nil {
+			return WorkspaceOutput{}, err
+		}
+	case "instructions":
+		value.Instructions, value.Warnings, err = r.instructionFiles(ctx, ws.Root)
+		if err != nil {
+			return WorkspaceOutput{}, err
+		}
+	case "skills":
+		value.Skills, value.Warnings, err = r.discoverSkills(ctx, ws.Root)
+		if err != nil {
+			return WorkspaceOutput{}, err
+		}
+	case "skill":
+		value.Skill, value.Warnings, err = r.loadSkill(ctx, ws.Root, input.Name)
+		if err != nil {
+			return WorkspaceOutput{}, err
+		}
+	default:
+		return WorkspaceOutput{}, errors.New("workspace action must be info, bootstrap, instructions, skills, or skill")
 	}
 	return value, nil
 }
@@ -397,7 +496,7 @@ func (r *Registry) read(_ context.Context, input ReadInput) (ReadOutput, error) 
 		tables, rows, err := readSQLite(ws, dbPath, selector, input.Query)
 		return ReadOutput{CWD: ws.Root, Path: input.Path, Type: "sqlite", Tables: tables, Rows: rows}, err
 	}
-	abs, err := ws.Resolve(input.Path, true)
+	abs, outsideWorkspace, err := r.resolveReadPath(ws, input.Path)
 	if err != nil {
 		return ReadOutput{}, err
 	}
@@ -409,6 +508,10 @@ func (r *Registry) read(_ context.Context, input ReadInput) (ReadOutput, error) 
 		if input.Depth == 0 {
 			input.Depth = 2
 		}
+		if outsideWorkspace {
+			entries, truncated, err := treeAbsolute(abs, input.Depth, input.MaxEntries, input.IncludeHidden, r.MaxFileBytes, r.MaxSearchResults, r.MaxTreeEntries)
+			return ReadOutput{CWD: ws.Root, Path: filepath.ToSlash(input.Path), Type: "directory", Entries: entries, Truncated: truncated}, err
+		}
 		entries, truncated, err := ws.Tree(input.Path, input.Depth, input.MaxEntries, input.IncludeHidden)
 		return ReadOutput{CWD: ws.Root, Path: filepath.ToSlash(input.Path), Type: "directory", Entries: entries, Truncated: truncated}, err
 	}
@@ -419,6 +522,14 @@ func (r *Registry) read(_ context.Context, input ReadInput) (ReadOutput, error) 
 	if strings.HasSuffix(strings.ToLower(input.Path), ".pdf") {
 		content, err := readPDF(abs)
 		return ReadOutput{CWD: ws.Root, Path: filepath.ToSlash(input.Path), Type: "pdf", Content: content}, err
+	}
+	if outsideWorkspace {
+		file, err := readAbsoluteFile(abs, input.StartLine, input.EndLine, input.Mode, r.MaxFileBytes)
+		if err != nil {
+			return ReadOutput{}, err
+		}
+		file.Path = filepath.ToSlash(input.Path)
+		return ReadOutput{CWD: ws.Root, Path: filepath.ToSlash(input.Path), Type: "file", File: &file, Truncated: file.Truncated}, nil
 	}
 	file, err := ws.ReadFile(input.Path, input.StartLine, input.EndLine, input.Mode)
 	if err != nil {
@@ -695,10 +806,13 @@ func (r *Registry) todo(ctx context.Context, input TodoInput) (TodoOutput, error
 	previous := cloneTodos(state.todos)
 	next := cloneTodos(previous)
 	var completed []string
+	var warnings []string
 	op := strings.ToLower(strings.TrimSpace(input.Op))
 	switch op {
+	case "set":
+		next, warnings, err = normalizeTodoSet(input.Todos)
 	case "init":
-		next, err = normalizeTodoList(input.List)
+		next, warnings, err = normalizeTodoList(input.List)
 	case "view":
 	case "append":
 		next, err = todoAppend(next, input.Phase, input.Items)
@@ -713,15 +827,18 @@ func (r *Registry) todo(ctx context.Context, input TodoInput) (TodoOutput, error
 	case "archive":
 		next = nil
 	default:
-		err = errors.New("todo op must be init, view, start, done, drop, rm, append, or archive")
+		err = todoValidationError{code: "invalid_op", message: "todo op must be set, init, view, start, done, drop, rm, append, or archive", field: "op", hint: "Use one of: set, init, view, start, done, drop, rm, append, archive."}
 	}
 	if err != nil {
-		return r.todoOutput(input.Op, previous, completed, state), err
+		if validation, ok := asTodoValidationError(err); ok {
+			return r.todoOutput(input.Op, previous, completed, warnings, state, false, &validation), nil
+		}
+		return TodoOutput{}, err
 	}
 	if op != "view" {
 		state.todos = next
 		now := time.Now().UTC()
-		if state.created.IsZero() || op == "init" {
+		if state.created.IsZero() || op == "init" || op == "set" {
 			state.created = now
 		}
 		state.updated = now
@@ -736,10 +853,10 @@ func (r *Registry) todo(ctx context.Context, input TodoInput) (TodoOutput, error
 			return TodoOutput{}, err
 		}
 	}
-	return r.todoOutput(input.Op, cloneTodos(state.todos), completed, state), nil
+	return r.todoOutput(input.Op, cloneTodos(state.todos), completed, warnings, state, true, nil), nil
 }
 
-func (r *Registry) todoOutput(op string, phases []TodoPhase, completed []string, state *todoState) TodoOutput {
+func (r *Registry) todoOutput(op string, phases []TodoPhase, completed []string, warnings []string, state *todoState, applied bool, validation *todoValidationError) TodoOutput {
 	status := state.status
 	if status == "" {
 		status = "active"
@@ -749,7 +866,12 @@ func (r *Registry) todoOutput(op string, phases []TodoPhase, completed []string,
 	if !updated.IsZero() {
 		age = int64(time.Since(updated).Seconds())
 	}
-	out := TodoOutput{Op: op, Status: status, Phases: phases, CompletedTasks: completed, AgeSeconds: age, Stale: age > int64((7 * 24 * time.Hour).Seconds()), Summary: formatTodos(phases)}
+	out := TodoOutput{Op: op, Status: status, Applied: applied, Phases: phases, Todos: flattenTodos(phases), CompletedTasks: completed, Warnings: warnings, AgeSeconds: age, Stale: age > int64((7 * 24 * time.Hour).Seconds()), Summary: formatTodos(phases)}
+	if validation != nil {
+		out.Status = "rejected"
+		out.Error = &TodoError{Code: validation.code, Message: validation.message, Field: validation.field, Hint: validation.hint, Recoverable: true}
+		out.SuggestedCalls = validation.suggestions
+	}
 	if !state.created.IsZero() {
 		out.CreatedAt = state.created.Format(time.RFC3339)
 	}
@@ -971,6 +1093,314 @@ func (r *Registry) root() string {
 		return abs
 	}
 	return resolved
+}
+
+func (r *Registry) resolveReadPath(ws *workspace.Workspace, path string) (string, bool, error) {
+	if strings.ContainsRune(path, '\x00') {
+		return "", false, errors.New("path contains NUL")
+	}
+	if !filepath.IsAbs(path) {
+		abs, err := ws.Resolve(path, true)
+		return abs, false, err
+	}
+	clean := filepath.Clean(path)
+	info, err := os.Lstat(clean)
+	if err != nil {
+		return "", true, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		resolved, err := filepath.EvalSymlinks(clean)
+		if err != nil {
+			return "", true, fmt.Errorf("resolve symlinks: %w", err)
+		}
+		return resolved, true, nil
+	}
+	return clean, true, nil
+}
+
+func readAbsoluteFile(abs string, startLine, endLine int, mode string, maxFileBytes int64) (workspace.ReadResult, error) {
+	reader := &workspace.Workspace{Root: filepath.Dir(abs), MaxFileBytes: maxFileBytes}
+	return reader.ReadFile(filepath.Base(abs), startLine, endLine, mode)
+}
+
+func treeAbsolute(abs string, depth, maxEntries int, includeHidden bool, maxFileBytes int64, maxSearchResults, maxTreeEntries int) ([]workspace.TreeEntry, bool, error) {
+	reader := &workspace.Workspace{Root: abs, MaxFileBytes: maxFileBytes, MaxSearchResults: maxSearchResults, MaxTreeEntries: maxTreeEntries}
+	return reader.Tree(".", depth, maxEntries, includeHidden)
+}
+
+func (r *Registry) instructionFiles(ctx context.Context, cwd string) ([]InstructionFile, []string, error) {
+	root := r.root()
+	repoRoot := r.scopeRoot(ctx, cwd)
+	dirs := uniqueDirs(append([]string{root}, ancestorDirs(repoRoot, cwd)...))
+	instructions := make([]InstructionFile, 0, len(dirs))
+	var warnings []string
+	for _, dir := range dirs {
+		path := filepath.Join(dir, "AGENTS.md")
+		info, err := os.Stat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("read %s: %v", filepath.ToSlash(path), err))
+			continue
+		}
+		if info.IsDir() {
+			continue
+		}
+		resolved, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("resolve %s: %v", filepath.ToSlash(path), err))
+			continue
+		}
+		if !isWithin(root, resolved) {
+			warnings = append(warnings, fmt.Sprintf("skipped %s: resolves outside workspace root", filepath.ToSlash(path)))
+			continue
+		}
+		data, err := os.ReadFile(resolved)
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("read %s: %v", filepath.ToSlash(path), err))
+			continue
+		}
+		instructions = append(instructions, InstructionFile{Path: filepath.ToSlash(mustRel(root, path)), Scope: instructionScope(root, repoRoot, dir), Content: string(data), Bytes: len(data)})
+	}
+	return instructions, warnings, nil
+}
+
+func (r *Registry) discoverSkills(ctx context.Context, cwd string) ([]SkillSummary, []string, error) {
+	root := r.root()
+	repoRoot := r.scopeRoot(ctx, cwd)
+	skills := map[string]SkillSummary{}
+	var warnings []string
+	for _, source := range []struct {
+		name string
+		dir  string
+	}{
+		{name: "global", dir: globalSkillsDir()},
+		{name: "repo", dir: filepath.Join(repoRoot, ".agents", "skills")},
+	} {
+		if source.dir == "" {
+			continue
+		}
+		if source.name == "repo" && !isWithin(root, source.dir) {
+			continue
+		}
+		found, sourceWarnings := scanSkillDir(root, source.name, source.dir)
+		warnings = append(warnings, sourceWarnings...)
+		for _, skill := range found {
+			if previous, ok := skills[skill.Name]; ok && source.name == "repo" {
+				skill.Overrides = previous.Source
+			}
+			skills[skill.Name] = skill
+		}
+	}
+	out := make([]SkillSummary, 0, len(skills))
+	for _, skill := range skills {
+		out = append(out, skill)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, warnings, nil
+}
+
+func (r *Registry) loadSkill(ctx context.Context, cwd, name string) (*SkillDetail, []string, error) {
+	name = strings.TrimSpace(name)
+	if !safeSkillName(name) {
+		return nil, nil, errors.New("skill name must contain only letters, numbers, underscores, dashes, or dots")
+	}
+	skills, warnings, err := r.discoverSkills(ctx, cwd)
+	if err != nil {
+		return nil, warnings, err
+	}
+	for _, skill := range skills {
+		if skill.Name != name {
+			continue
+		}
+		data, err := os.ReadFile(filepath.FromSlash(skill.Path))
+		if err != nil {
+			return nil, warnings, err
+		}
+		detail := &SkillDetail{SkillSummary: skill, Content: string(data), Bytes: len(data)}
+		return detail, warnings, nil
+	}
+	return nil, warnings, fmt.Errorf("skill %q not found", name)
+}
+
+func (r *Registry) scopeRoot(ctx context.Context, cwd string) string {
+	root := r.root()
+	if repoRoot, ok := gitRepoRoot(ctx, cwd); ok {
+		repoRoot, err := filepath.EvalSymlinks(repoRoot)
+		if err == nil && isWithin(root, repoRoot) {
+			return repoRoot
+		}
+	}
+	return cwd
+}
+
+func ancestorDirs(from, to string) []string {
+	from = filepath.Clean(from)
+	to = filepath.Clean(to)
+	if !isWithin(from, to) {
+		return []string{to}
+	}
+	rel, err := filepath.Rel(from, to)
+	if err != nil || rel == "." {
+		return []string{from}
+	}
+	dirs := []string{from}
+	current := from
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		if part == "." || part == "" {
+			continue
+		}
+		current = filepath.Join(current, part)
+		dirs = append(dirs, current)
+	}
+	return dirs
+}
+
+func uniqueDirs(in []string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(in))
+	for _, dir := range in {
+		dir = filepath.Clean(dir)
+		if seen[dir] {
+			continue
+		}
+		seen[dir] = true
+		out = append(out, dir)
+	}
+	return out
+}
+
+func instructionScope(workspaceRoot, repoRoot, dir string) string {
+	switch dir {
+	case workspaceRoot:
+		return "workspace"
+	case repoRoot:
+		return "repo"
+	default:
+		return "directory"
+	}
+}
+
+func globalSkillsDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".agents", "skills")
+}
+
+func scanSkillDir(workspaceRoot, source, dir string) ([]SkillSummary, []string) {
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, []string{fmt.Sprintf("scan skills %s: %v", filepath.ToSlash(dir), err)}
+	}
+	var skills []SkillSummary
+	var warnings []string
+	for _, entry := range entries {
+		if !entry.IsDir() || !safeSkillName(entry.Name()) {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name(), "SKILL.md")
+		info, err := os.Stat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil || info.IsDir() {
+			if err != nil {
+				warnings = append(warnings, fmt.Sprintf("stat skill %s: %v", filepath.ToSlash(path), err))
+			}
+			continue
+		}
+		resolved, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("resolve skill %s: %v", filepath.ToSlash(path), err))
+			continue
+		}
+		if source == "repo" && !isWithin(workspaceRoot, resolved) {
+			warnings = append(warnings, fmt.Sprintf("skipped skill %s: resolves outside workspace root", filepath.ToSlash(path)))
+			continue
+		}
+		data, err := os.ReadFile(resolved)
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("read skill %s: %v", filepath.ToSlash(path), err))
+			continue
+		}
+		name, description, triggers := skillMetadata(entry.Name(), string(data))
+		skills = append(skills, SkillSummary{Name: name, Description: description, Triggers: triggers, Source: source, Path: filepath.ToSlash(resolved)})
+	}
+	return skills, warnings
+}
+
+func skillMetadata(fallbackName, content string) (string, string, []string) {
+	name := fallbackName
+	var description string
+	var triggers []string
+	lines := strings.Split(content, "\n")
+	if len(lines) > 0 && strings.TrimSpace(lines[0]) == "---" {
+		for i := 1; i < len(lines); i++ {
+			line := strings.TrimSpace(lines[i])
+			if line == "---" {
+				break
+			}
+			key, value, ok := strings.Cut(line, ":")
+			if ok {
+				switch strings.ToLower(strings.TrimSpace(key)) {
+				case "name":
+					if v := strings.Trim(strings.TrimSpace(value), `"'`); v != "" && safeSkillName(v) {
+						name = v
+					}
+				case "description":
+					description = strings.Trim(strings.TrimSpace(value), `"'`)
+				case "triggers":
+					if strings.TrimSpace(value) != "" {
+						triggers = append(triggers, strings.Trim(strings.TrimSpace(value), `"'`))
+					}
+				}
+				continue
+			}
+			if strings.HasPrefix(line, "-") {
+				trigger := strings.Trim(strings.TrimSpace(strings.TrimPrefix(line, "-")), `"'`)
+				if trigger != "" {
+					triggers = append(triggers, trigger)
+				}
+			}
+		}
+	}
+	if description == "" {
+		for _, line := range lines {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "#") {
+				description = strings.TrimSpace(strings.TrimLeft(line, "#"))
+				break
+			}
+		}
+	}
+	return name, description, triggers
+}
+
+func safeSkillName(name string) bool {
+	if name == "" || name == "." || name == ".." {
+		return false
+	}
+	for _, r := range name {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-' || r == '.' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func mustRel(root, path string) string {
+	rel, err := filepath.Rel(root, path)
+	if err != nil {
+		return path
+	}
+	return rel
 }
 
 func isWithin(root, candidate string) bool {
@@ -1557,33 +1987,146 @@ func cloneTodos(in []TodoPhase) []TodoPhase {
 	return out
 }
 
-func normalizeTodoList(in []TodoSeed) ([]TodoPhase, error) {
+func normalizeTodoSet(in []TodoSet) ([]TodoPhase, []string, error) {
 	if len(in) == 0 {
-		return nil, errors.New("todo init requires list")
+		return nil, nil, todoValidationError{code: "missing_todos", message: "todo set requires todos", field: "todos", hint: "Call todo op=set with todos containing content/status/priority entries."}
+	}
+	phaseIndex := map[string]int{}
+	seenTasks := map[string]bool{}
+	var phases []TodoPhase
+	var warnings []string
+	for i, item := range in {
+		text := strings.TrimSpace(item.Content)
+		if text == "" {
+			return nil, warnings, todoValidationError{code: "empty_item", message: "todo content is required", field: fmt.Sprintf("todos[%d].content", i), hint: "Remove empty todos or replace them with concrete tasks."}
+		}
+		status, statusWarning, err := normalizeTodoStatus(item.Status, fmt.Sprintf("todos[%d].status", i))
+		if err != nil {
+			return nil, warnings, err
+		}
+		if statusWarning != "" {
+			warnings = append(warnings, statusWarning)
+		}
+		priority, priorityWarning, err := normalizeTodoPriority(item.Priority, fmt.Sprintf("todos[%d].priority", i))
+		if err != nil {
+			return nil, warnings, err
+		}
+		if priorityWarning != "" {
+			warnings = append(warnings, priorityWarning)
+		}
+		phase := strings.TrimSpace(item.Phase)
+		if phase == "" {
+			phase = "Todos"
+		}
+		key := strings.ToLower(phase)
+		idx, ok := phaseIndex[key]
+		if !ok {
+			phaseIndex[key] = len(phases)
+			phases = append(phases, TodoPhase{Phase: phase})
+			idx = len(phases) - 1
+		}
+		taskKey := strings.ToLower(phase) + "\x00" + strings.ToLower(text)
+		if seenTasks[taskKey] {
+			warnings = append(warnings, fmt.Sprintf("removed duplicate task %q from phase %q", text, phase))
+			continue
+		}
+		seenTasks[taskKey] = true
+		phases[idx].Items = append(phases[idx].Items, TodoItem{Text: text, Status: status, Priority: priority})
+	}
+	return phases, warnings, nil
+}
+
+func normalizeTodoStatus(status, field string) (string, string, error) {
+	status = strings.ToLower(strings.TrimSpace(status))
+	if status == "" {
+		return "pending", "defaulted empty todo status to pending", nil
+	}
+	switch status {
+	case "pending", "in_progress", "completed", "cancelled", "abandoned":
+		return status, "", nil
+	case "done":
+		return "completed", "normalized todo status done to completed", nil
+	case "todo":
+		return "pending", "normalized todo status todo to pending", nil
+	case "canceled":
+		return "cancelled", "normalized todo status canceled to cancelled", nil
+	default:
+		return "", "", todoValidationError{code: "invalid_status", message: fmt.Sprintf("invalid todo status %q", status), field: field, hint: "Use pending, in_progress, completed, cancelled, or abandoned."}
+	}
+}
+
+func normalizeTodoPriority(priority, field string) (string, string, error) {
+	priority = strings.ToLower(strings.TrimSpace(priority))
+	if priority == "" {
+		return "medium", "defaulted empty todo priority to medium", nil
+	}
+	switch priority {
+	case "high", "medium", "low":
+		return priority, "", nil
+	default:
+		return "", "", todoValidationError{code: "invalid_priority", message: fmt.Sprintf("invalid todo priority %q", priority), field: field, hint: "Use high, medium, or low."}
+	}
+}
+
+func flattenTodos(phases []TodoPhase) []TodoSet {
+	out := []TodoSet{}
+	for _, phase := range phases {
+		for _, item := range phase.Items {
+			priority := item.Priority
+			if priority == "" {
+				priority = "medium"
+			}
+			out = append(out, TodoSet{Content: item.Text, Status: item.Status, Priority: priority, Phase: phase.Phase})
+		}
+	}
+	return out
+}
+
+func normalizeTodoList(in []TodoSeed) ([]TodoPhase, []string, error) {
+	if len(in) == 0 {
+		return nil, nil, todoValidationError{code: "missing_list", message: "todo init requires list", field: "list", hint: "Call todo op=init with list containing phase/items entries."}
 	}
 	out := make([]TodoPhase, 0, len(in))
-	seen := map[string]bool{}
-	for _, phase := range in {
+	phaseIndex := map[string]int{}
+	var warnings []string
+	for i, phase := range in {
 		name := strings.TrimSpace(phase.Phase)
 		if name == "" {
-			return nil, errors.New("todo phase name is required")
+			if len(in) == 1 {
+				name = "Todos"
+				warnings = append(warnings, "defaulted empty phase name to \"Todos\"")
+			} else {
+				return nil, warnings, todoValidationError{code: "missing_phase", message: "todo phase name is required", field: fmt.Sprintf("list[%d].phase", i), hint: "Provide a phase name, or use a single unnamed list item to default to Todos."}
+			}
 		}
 		key := strings.ToLower(name)
-		if seen[key] {
-			return nil, fmt.Errorf("duplicate todo phase %q", name)
+		idx, exists := phaseIndex[key]
+		if exists {
+			warnings = append(warnings, fmt.Sprintf("merged duplicate phase %q", name))
+		} else {
+			phaseIndex[key] = len(out)
+			out = append(out, TodoPhase{Phase: name})
+			idx = len(out) - 1
 		}
-		seen[key] = true
-		items := make([]TodoItem, 0, len(phase.Items))
-		for _, item := range phase.Items {
+		seenItems := map[string]bool{}
+		for _, existing := range out[idx].Items {
+			seenItems[strings.ToLower(existing.Text)] = true
+		}
+		for j, item := range phase.Items {
 			text := strings.TrimSpace(item)
 			if text == "" {
-				return nil, errors.New("todo item text is required")
+				return nil, warnings, todoValidationError{code: "empty_item", message: "todo item text is required", field: fmt.Sprintf("list[%d].items[%d]", i, j), hint: "Remove empty todo items or replace them with concrete tasks."}
 			}
-			items = append(items, TodoItem{Text: text, Status: "pending"})
+			itemKey := strings.ToLower(text)
+			if seenItems[itemKey] {
+				warnings = append(warnings, fmt.Sprintf("removed duplicate task %q from phase %q", text, name))
+				continue
+			}
+			seenItems[itemKey] = true
+			out[idx].Items = append(out[idx].Items, TodoItem{Text: text, Status: "pending", Priority: "medium"})
 		}
-		out = append(out, TodoPhase{Phase: name, Items: items})
 	}
-	return out, nil
+	return out, warnings, nil
 }
 
 func todoAppend(phases []TodoPhase, phase string, items []string) ([]TodoPhase, error) {
@@ -1592,7 +2135,7 @@ func todoAppend(phases []TodoPhase, phase string, items []string) ([]TodoPhase, 
 		phase = "Todos"
 	}
 	if len(items) == 0 {
-		return nil, errors.New("todo append requires items")
+		return nil, todoValidationError{code: "missing_items", message: "todo append requires items", field: "items", hint: "Call todo op=append with one or more items."}
 	}
 	idx := findPhase(phases, phase)
 	if idx < 0 {
@@ -1602,9 +2145,9 @@ func todoAppend(phases []TodoPhase, phase string, items []string) ([]TodoPhase, 
 	for _, item := range items {
 		text := strings.TrimSpace(item)
 		if text == "" {
-			return nil, errors.New("todo append item cannot be empty")
+			return nil, todoValidationError{code: "empty_item", message: "todo append item cannot be empty", field: "items", hint: "Remove empty items or replace them with concrete tasks."}
 		}
-		phases[idx].Items = append(phases[idx].Items, TodoItem{Text: text, Status: "pending"})
+		phases[idx].Items = append(phases[idx].Items, TodoItem{Text: text, Status: "pending", Priority: "medium"})
 	}
 	return phases, nil
 }
@@ -1676,24 +2219,31 @@ func findTodo(phases []TodoPhase, phase, task string, wholePhase bool) (int, int
 	if strings.TrimSpace(phase) != "" {
 		pi = findPhase(phases, phase)
 		if pi < 0 {
-			return 0, 0, fmt.Errorf("todo phase %q not found", phase)
+			return 0, 0, todoValidationError{code: "missing_phase", message: fmt.Sprintf("todo phase %q not found", phase), field: "phase", hint: "Run todo op=view to inspect phases, or use todo op=append to create the phase."}
 		}
 	} else if len(phases) == 0 {
-		return 0, 0, errors.New("todo list is empty")
+		return 0, 0, todoValidationError{code: "empty_todo", message: "todo list is empty", hint: "Call todo op=init before starting, completing, dropping, or removing tasks."}
 	}
 	if wholePhase {
 		return pi, -1, nil
 	}
 	needle := strings.ToLower(strings.TrimSpace(task))
 	if needle == "" {
-		return 0, 0, errors.New("todo task is required")
+		return 0, 0, todoValidationError{code: "missing_task", message: "todo task is required", field: "task", hint: "Provide a task substring, or provide only phase for whole-phase operations that support it."}
 	}
+	matches := []int{}
 	for i, item := range phases[pi].Items {
 		if strings.Contains(strings.ToLower(item.Text), needle) {
-			return pi, i, nil
+			matches = append(matches, i)
 		}
 	}
-	return 0, 0, fmt.Errorf("todo task %q not found", task)
+	if len(matches) == 1 {
+		return pi, matches[0], nil
+	}
+	if len(matches) > 1 {
+		return 0, 0, todoValidationError{code: "ambiguous_task", message: fmt.Sprintf("todo task %q matched multiple tasks", task), field: "task", hint: "Provide the phase and a longer task substring."}
+	}
+	return 0, 0, todoValidationError{code: "missing_task", message: fmt.Sprintf("todo task %q not found", task), field: "task", hint: "Run todo op=view to inspect tasks, or use todo op=append to add the task."}
 }
 
 func formatTodos(phases []TodoPhase) string {
