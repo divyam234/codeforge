@@ -20,11 +20,11 @@ func TestVersionRequested(t *testing.T) {
 	}
 }
 
-func TestLoggerCanBeDirectedAwayFromStdout(t *testing.T) {
+func TestLoggerCanBeDirectedToStderr(t *testing.T) {
 	var stderr bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&stderr, nil))
-	logger.Info("stdio-safe")
-	if !strings.Contains(stderr.String(), "stdio-safe") {
+	logger.Info("stderr-safe")
+	if !strings.Contains(stderr.String(), "stderr-safe") {
 		t.Fatalf("logger did not write to the configured stderr sink: %q", stderr.String())
 	}
 }

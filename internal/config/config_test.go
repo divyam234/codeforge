@@ -69,7 +69,7 @@ func TestLoadDerivesGlobalDefaultStateDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := filepath.Join(home, "codeforge-mcp")
+	want := filepath.Join(home, "codeforge")
 	if first.StateDir != want || second.StateDir != want || third.StateDir != want {
 		t.Fatalf("unexpected derived state directory: %q %q %q, want %q", first.StateDir, second.StateDir, third.StateDir, want)
 	}

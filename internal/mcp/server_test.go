@@ -46,27 +46,19 @@ func testServer() *Server {
 func connectTestClient(t *testing.T, server *Server) *sdkmcp.ClientSession {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	serverTransport, clientTransport := sdkmcp.NewInMemoryTransports()
-	serverErrors := make(chan error, 1)
-	go func() { serverErrors <- server.RunTransport(ctx, serverTransport) }()
+	httpServer := httptest.NewServer(server.HTTPHandler())
 
 	client := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "test-client", Version: "1"}, nil)
-	session, err := client.Connect(ctx, clientTransport, nil)
+	session, err := client.Connect(ctx, &sdkmcp.StreamableClientTransport{Endpoint: httpServer.URL + "/mcp"}, nil)
 	if err != nil {
+		httpServer.Close()
 		cancel()
 		t.Fatalf("connect client: %v", err)
 	}
 	t.Cleanup(func() {
 		_ = session.Close()
+		httpServer.Close()
 		cancel()
-		select {
-		case err := <-serverErrors:
-			if err != nil && !errors.Is(err, context.Canceled) {
-				t.Errorf("server shutdown: %v", err)
-			}
-		case <-time.After(2 * time.Second):
-			t.Error("server did not stop")
-		}
 	})
 	return session
 }

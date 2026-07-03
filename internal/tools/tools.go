@@ -22,11 +22,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/divyam234/codeforge-mcp/internal/lsp"
-	"github.com/divyam234/codeforge-mcp/internal/mcp"
-	proc "github.com/divyam234/codeforge-mcp/internal/process"
-	"github.com/divyam234/codeforge-mcp/internal/storage"
-	"github.com/divyam234/codeforge-mcp/internal/workspace"
+	"github.com/divyam234/codeforge/internal/lsp"
+	"github.com/divyam234/codeforge/internal/mcp"
+	proc "github.com/divyam234/codeforge/internal/process"
+	"github.com/divyam234/codeforge/internal/storage"
+	"github.com/divyam234/codeforge/internal/workspace"
 	_ "modernc.org/sqlite"
 )
 

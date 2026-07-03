@@ -17,9 +17,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/divyam234/codeforge-mcp/internal/mcp"
-	proc "github.com/divyam234/codeforge-mcp/internal/process"
-	"github.com/divyam234/codeforge-mcp/internal/storage"
+	"github.com/divyam234/codeforge/internal/mcp"
+	proc "github.com/divyam234/codeforge/internal/process"
+	"github.com/divyam234/codeforge/internal/storage"
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 	_ "modernc.org/sqlite"
 )
@@ -66,23 +66,18 @@ func connectRegistry(t *testing.T, registry *Registry) *sdkmcp.ClientSession {
 	server := mcp.NewServer("test", "1", "instructions", slog.New(slog.NewTextHandler(io.Discard, nil)))
 	registry.Register(server)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	serverTransport, clientTransport := sdkmcp.NewInMemoryTransports()
-	serverErrors := make(chan error, 1)
-	go func() { serverErrors <- server.RunTransport(ctx, serverTransport) }()
+	httpServer := httptest.NewServer(server.HTTPHandler())
 	client := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "tools-test", Version: "1"}, nil)
-	session, err := client.Connect(ctx, clientTransport, nil)
+	session, err := client.Connect(ctx, &sdkmcp.StreamableClientTransport{Endpoint: httpServer.URL + "/mcp"}, nil)
 	if err != nil {
+		httpServer.Close()
 		cancel()
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
 		_ = session.Close()
+		httpServer.Close()
 		cancel()
-		select {
-		case <-serverErrors:
-		case <-time.After(time.Second):
-			t.Error("server did not stop")
-		}
 	})
 	return session
 }

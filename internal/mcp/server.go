@@ -218,10 +218,6 @@ func truncateLogValue(value string, max int) string {
 	return value[:max] + "..."
 }
 
-func (s *Server) Run(ctx context.Context) error {
-	return s.sdk.Run(ctx, &sdkmcp.StdioTransport{})
-}
-
 func (s *Server) RunHTTP(ctx context.Context, addr string) error {
 	srv := &http.Server{Addr: addr, Handler: s.HTTPHandler()}
 	go func() {
@@ -244,16 +240,12 @@ func (s *Server) HTTPHandler() http.Handler {
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/" {
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			_, _ = io.WriteString(w, "CodeForge MCP\n\nMCP: /mcp\nOpenAPI: /openapi.json\nREST tools: /tools/{tool_name}\n")
+			_, _ = io.WriteString(w, "CodeForge\n\nMCP: /mcp\nOpenAPI: /openapi.json\nREST tools: /tools/{tool_name}\n")
 			return
 		}
 		http.NotFound(w, r)
 	})
 	return s.requireAPIKey(mux)
-}
-
-func (s *Server) RunTransport(ctx context.Context, transport sdkmcp.Transport) error {
-	return s.sdk.Run(ctx, transport)
 }
 
 func (s *Server) SDK() *sdkmcp.Server { return s.sdk }

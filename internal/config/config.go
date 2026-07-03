@@ -158,15 +158,15 @@ func commandSet(value string) map[string]struct{} {
 
 func defaultStateDir() (string, error) {
 	if base := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); base != "" {
-		return filepath.Join(base, "codeforge-mcp"), nil
+		return filepath.Join(base, "codeforge"), nil
 	}
 	home, err := os.UserHomeDir()
 	if err == nil && home != "" {
-		return filepath.Join(home, ".local", "state", "codeforge-mcp"), nil
+		return filepath.Join(home, ".local", "state", "codeforge"), nil
 	}
 	base, err := os.UserConfigDir()
 	if err != nil {
 		return "", fmt.Errorf("resolve default state directory: %w", err)
 	}
-	return filepath.Join(base, "codeforge-mcp", "state"), nil
+	return filepath.Join(base, "codeforge", "state"), nil
 }

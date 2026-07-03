@@ -1,6 +1,6 @@
-# CodeForge MCP
+# CodeForge
 
-CodeForge MCP is a compact, model-neutral coding harness written in Go. ChatGPT or another MCP client performs the reasoning; CodeForge exposes typed workspace, read/write/edit, search, AST, planning, handoff, review, todo, command, job, and SQLite-backed runtime-state tools.
+CodeForge is a compact, model-neutral coding harness written in Go. ChatGPT or another MCP client performs the reasoning; CodeForge exposes typed workspace, read/write/edit, search, AST, planning, handoff, review, todo, command, job, and SQLite-backed runtime-state tools.
 
 It uses the official `github.com/modelcontextprotocol/go-sdk` and runs as a streamable HTTP MCP server on port 8080. The HTTP server also exposes built-in OpenAPI and REST tool-call endpoints, so a separate MCP-to-OpenAPI proxy is not required. Logs go to stderr.
 
@@ -208,9 +208,9 @@ The database currently stores schema metadata, known workspace records, repo/cwd
 
 ```bash
 export CODEFORGE_WORKSPACE_ROOT="$HOME/src/my-repo"
-# Optional; defaults to one global state directory at $XDG_STATE_HOME/codeforge-mcp
-# or $HOME/.local/state/codeforge-mcp.
-export CODEFORGE_STATE_DIR="$HOME/.local/state/codeforge-mcp"
+# Optional; defaults to one global state directory at $XDG_STATE_HOME/codeforge
+# or $HOME/.local/state/codeforge.
+export CODEFORGE_STATE_DIR="$HOME/.local/state/codeforge"
 export CODEFORGE_COMMAND_POLICY=unrestricted
 export CODEFORGE_FOREGROUND_YIELD_MS=10000
 ```
@@ -254,11 +254,11 @@ VERSION=0.1.0 just release
 
 ```bash
 go test ./...
-go run ./cmd/codeforge-mcp
+go run ./cmd/codeforge
 ```
 
 Run with an explicit workspace root:
 
 ```bash
-CODEFORGE_WORKSPACE_ROOT=/path/to/repo go run ./cmd/codeforge-mcp
+CODEFORGE_WORKSPACE_ROOT=/path/to/repo go run ./cmd/codeforge
 ```

@@ -9,11 +9,11 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/divyam234/codeforge-mcp/internal/config"
-	"github.com/divyam234/codeforge-mcp/internal/mcp"
-	proc "github.com/divyam234/codeforge-mcp/internal/process"
-	"github.com/divyam234/codeforge-mcp/internal/storage"
-	"github.com/divyam234/codeforge-mcp/internal/tools"
+	"github.com/divyam234/codeforge/internal/config"
+	"github.com/divyam234/codeforge/internal/mcp"
+	proc "github.com/divyam234/codeforge/internal/process"
+	"github.com/divyam234/codeforge/internal/storage"
+	"github.com/divyam234/codeforge/internal/tools"
 )
 
 var version = "0.6.4"
@@ -60,7 +60,7 @@ func run() int {
 	}
 
 	server := mcp.NewServer(
-		"CodeForge MCP",
+		"CodeForge",
 		version,
 		"Act as the coding agent. For substantial work or cwd/repo changes, start with workspace action=bootstrap to load AGENTS.md and skill summaries. Use plan op=start for risky work, approve/build before mutations, read/find/search to inspect, edit with hashline anchors, write for new files or full rewrites, bash for commands, and job only for retained background work. Prefer explicit cwd outside the default workspace root. Finish after validation and review.",
 		logger,
@@ -74,7 +74,7 @@ func run() int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	logger.Info("CodeForge MCP starting", "transport", "http", "http_address", cfg.HTTPAddress, "http_auth", cfg.APIKey != "", "workspace_root", cfg.WorkspaceRoot, "state_dir", cfg.StateDir, "version", version)
+	logger.Info("CodeForge starting", "transport", "http", "http_address", cfg.HTTPAddress, "http_auth", cfg.APIKey != "", "workspace_root", cfg.WorkspaceRoot, "state_dir", cfg.StateDir, "version", version)
 
 	if err := server.RunHTTP(ctx, cfg.HTTPAddress); err != nil && !errors.Is(err, context.Canceled) && ctx.Err() == nil {
 		logger.Error("MCP HTTP server failed", "error", err, "address", cfg.HTTPAddress)

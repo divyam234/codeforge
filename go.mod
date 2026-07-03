@@ -1,4 +1,4 @@
-module github.com/divyam234/codeforge-mcp
+module github.com/divyam234/codeforge
 
 go 1.25.0
 

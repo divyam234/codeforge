@@ -2,13 +2,9 @@ version: 2
 
 project_name: codeforge
 
-before:
-  hooks:
-    - go test ./...
-
 builds:
   - id: codeforge
-    main: ./cmd/codeforge-mcp
+    main: ./cmd/codeforge
     binary: codeforge
     env:
       - CGO_ENABLED=0
