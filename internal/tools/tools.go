@@ -40,8 +40,9 @@ type Registry struct {
 	Processes        *proc.Manager
 	ForegroundYield  time.Duration
 
-	mu        sync.Mutex
-	todoCache map[string]*todoState
+	mu            sync.Mutex
+	todoCache     map[string]*todoState
+	workflowCache map[string]*workflowState
 }
 
 type todoScope struct {
@@ -54,6 +55,18 @@ type todoState struct {
 	status  string
 	created time.Time
 	updated time.Time
+}
+
+type workflowState struct {
+	mode       string
+	status     string
+	planID     string
+	title      string
+	markdown   string
+	created    time.Time
+	updated    time.Time
+	approvedAt time.Time
+	builtAt    time.Time
 }
 
 type todoValidationError struct {
@@ -95,6 +108,9 @@ type WorkspaceOutput struct {
 	DeleteEnabled   bool              `json:"delete_enabled,omitempty"`
 	EditingWorkflow string            `json:"editing_workflow,omitempty"`
 	CommandWorkflow string            `json:"command_workflow,omitempty"`
+	WorkflowMode    string            `json:"workflow_mode,omitempty"`
+	WorkflowStatus  string            `json:"workflow_status,omitempty"`
+	ActivePlanID    string            `json:"active_plan_id,omitempty"`
 	Instructions    []InstructionFile `json:"instructions,omitempty"`
 	Skills          []SkillSummary    `json:"skills,omitempty"`
 	Skill           *SkillDetail      `json:"skill,omitempty"`
@@ -266,7 +282,7 @@ type EditOutput struct {
 type FindInput struct {
 	CWDInput
 	Pattern       string `json:"pattern" jsonschema:"Glob pattern such as **/*.go."`
-	Path          string `json:"path,omitempty" jsonschema:"Starting directory relative to cwd."`
+	Path          string `json:"path,omitempty" jsonschema:"Starting directory relative to cwd, or an absolute path for read-only inspection."`
 	IncludeHidden bool   `json:"include_hidden,omitempty"`
 	MaxResults    int    `json:"max_results,omitempty"`
 }
@@ -280,7 +296,7 @@ type FindOutput struct {
 type SearchInput struct {
 	CWDInput
 	Query         string `json:"query"`
-	Path          string `json:"path,omitempty"`
+	Path          string `json:"path,omitempty" jsonschema:"Starting path relative to cwd, or an absolute path for read-only inspection."`
 	Glob          string `json:"glob,omitempty"`
 	Regex         bool   `json:"regex,omitempty"`
 	CaseSensitive bool   `json:"case_sensitive,omitempty"`
@@ -328,18 +344,28 @@ type JobOutput struct {
 
 type PlanInput struct {
 	CWDInput
-	Task        string   `json:"task" jsonschema:"User request or desired outcome to plan for."`
+	Op          string   `json:"op,omitempty" jsonschema:"Workflow operation: draft, start, revise, status, approve, build, or reset. Defaults to draft for compatibility."`
+	PlanID      string   `json:"plan_id,omitempty" jsonschema:"Plan id returned by start/status; required when changing a non-active plan."`
+	Task        string   `json:"task,omitempty" jsonschema:"User request or desired outcome to plan for; required for op=draft or op=start."`
+	Markdown    string   `json:"markdown,omitempty" jsonschema:"Full revised plan markdown for op=revise or explicit content for op=start."`
 	Evidence    []string `json:"evidence,omitempty" jsonschema:"Files, commands, diagnostics, docs, or explicit user constraints already inspected."`
 	Constraints []string `json:"constraints,omitempty" jsonschema:"Safety limits, compatibility needs, repo conventions, test requirements, or tool-call budget."`
 	MaxChars    int      `json:"max_chars,omitempty" jsonschema:"Maximum markdown characters to return. Defaults to 8000."`
 }
 
 type PlanOutput struct {
-	CWD      string   `json:"cwd"`
-	Markdown string   `json:"markdown"`
-	Chars    int      `json:"chars"`
-	Sections []string `json:"sections"`
-	Warnings []string `json:"warnings,omitempty"`
+	CWD        string   `json:"cwd"`
+	Op         string   `json:"op,omitempty"`
+	Mode       string   `json:"mode"`
+	Status     string   `json:"status"`
+	PlanID     string   `json:"plan_id,omitempty"`
+	Title      string   `json:"title,omitempty"`
+	Markdown   string   `json:"markdown"`
+	Chars      int      `json:"chars"`
+	Sections   []string `json:"sections"`
+	ApprovedAt string   `json:"approved_at,omitempty"`
+	BuiltAt    string   `json:"built_at,omitempty"`
+	Warnings   []string `json:"warnings,omitempty"`
 }
 
 type HandoffInput struct {
@@ -391,14 +417,14 @@ type LSPInput struct {
 
 func (r *Registry) Register(server *mcp.Server) {
 	mcp.AddTool(server, readTool("workspace", "Workspace information", "Inspect workspace info and bootstrap AGENTS.md instructions plus available .agents skills."), r.workspaceInfo)
-	mcp.AddTool(server, readTool("read", "Read path", "Read a UTF-8 text file with hashline anchors or list a directory tree from cwd."), r.read)
+	mcp.AddTool(server, readTool("read", "Read path", "Read a UTF-8 text file with hashline anchors or list a directory tree from cwd; absolute paths are allowed for read-only inspection."), r.read)
 	mcp.AddTool(server, localWriteTool("write", "Write file", "Atomically create or replace a UTF-8 file relative to cwd."), r.write)
 	mcp.AddTool(server, localWriteTool("edit", "Hash-anchored edit", "Atomically apply stale-safe line edits against one read snapshot."), r.edit)
-	mcp.AddTool(server, readTool("find", "Find paths", "Find files below cwd using glob patterns such as **/*.go."), r.find)
-	mcp.AddTool(server, readTool("search", "Search content", "Search text files below cwd with literal or regular-expression matching and return line hashes."), r.search)
+	mcp.AddTool(server, readTool("find", "Find paths", "Find files below cwd or an absolute read-only path using glob patterns such as **/*.go."), r.find)
+	mcp.AddTool(server, readTool("search", "Search content", "Search text files below cwd or an absolute read-only path with literal or regular-expression matching and return line hashes."), r.search)
 	mcp.AddTool(server, readTool("ast_grep", "AST grep", "Search code structurally with ast-grep patterns using the ast-grep CLI."), r.astGrep)
 	mcp.AddTool(server, localWriteTool("ast_edit", "AST edit", "Preview or apply structural rewrites with ast-grep."), r.astEdit)
-	mcp.AddTool(server, readTool("plan", "Evidence-backed plan", "Produce a standardized plan template grounded in inspected evidence, constraints, validation, risks, and open questions."), r.plan)
+	mcp.AddTool(server, localWriteTool("plan", "Plan/build workflow", "Draft plans, enter read-only plan mode, approve plans, and switch to build mode for execution."), r.plan)
 	mcp.AddTool(server, readTool("handoff", "Reviewer handoff", "Generate a compact ChatGPT Web or peer-review packet with task, repo state, todos, diagnostics, and reviewer ask."), r.handoff)
 	mcp.AddTool(server, readTool("review", "Final review", "Summarize git status, diff stat, todo state, validation evidence, and warnings before the final response."), r.review)
 	mcp.AddTool(server, localWriteTool("todo", "Session todo", "Mutate or view a session-scoped phase/task todo list."), r.todo)
@@ -419,6 +445,13 @@ func (r *Registry) workspaceInfo(ctx context.Context, input WorkspaceInput) (Wor
 	value := WorkspaceOutput{
 		WorkspaceRoot: r.root(),
 		CWD:           ws.Root,
+	}
+	if scope, err := r.workflowScope(ctx, input.CWD); err == nil {
+		if workflow, err := r.loadWorkflowState(ctx, scope.ID); err == nil {
+			value.WorkflowMode = workflow.mode
+			value.WorkflowStatus = workflow.status
+			value.ActivePlanID = workflow.planID
+		}
 	}
 	switch action {
 	case "info":
@@ -538,7 +571,10 @@ func (r *Registry) read(_ context.Context, input ReadInput) (ReadOutput, error) 
 	return ReadOutput{CWD: ws.Root, Path: file.Path, Type: "file", File: &file, Truncated: file.Truncated}, nil
 }
 
-func (r *Registry) write(_ context.Context, input WriteInput) (WriteOutput, error) {
+func (r *Registry) write(ctx context.Context, input WriteInput) (WriteOutput, error) {
+	if err := r.requireBuildMode(ctx, input.CWD, "write"); err != nil {
+		return WriteOutput{}, err
+	}
 	ws, err := r.workspace(input.CWD)
 	if err != nil {
 		return WriteOutput{}, err
@@ -560,7 +596,10 @@ func (r *Registry) write(_ context.Context, input WriteInput) (WriteOutput, erro
 	return WriteOutput{CWD: ws.Root, Type: "file", Result: result}, err
 }
 
-func (r *Registry) edit(_ context.Context, input EditInput) (EditOutput, error) {
+func (r *Registry) edit(ctx context.Context, input EditInput) (EditOutput, error) {
+	if err := r.requireBuildMode(ctx, input.CWD, "edit"); err != nil {
+		return EditOutput{}, err
+	}
 	ws, err := r.workspace(input.CWD)
 	if err != nil {
 		return EditOutput{}, err
@@ -573,6 +612,14 @@ func (r *Registry) find(_ context.Context, input FindInput) (FindOutput, error) 
 	ws, err := r.workspace(input.CWD)
 	if err != nil {
 		return FindOutput{}, err
+	}
+	if filepath.IsAbs(input.Path) {
+		reader, path, err := r.absoluteReader(ws, input.Path)
+		if err != nil {
+			return FindOutput{}, err
+		}
+		paths, truncated, err := reader.Find(input.Pattern, path, input.IncludeHidden, input.MaxResults)
+		return FindOutput{CWD: ws.Root, Paths: paths, Truncated: truncated}, err
 	}
 	paths, truncated, err := ws.Find(input.Pattern, input.Path, input.IncludeHidden, input.MaxResults)
 	return FindOutput{CWD: ws.Root, Paths: paths, Truncated: truncated}, err
@@ -598,6 +645,14 @@ func (r *Registry) search(_ context.Context, input SearchInput) (SearchOutput, e
 		matches, truncated, err := searchZip(ws, input.Path, input.Query, input.Regex, input.CaseSensitive, input.MaxResults)
 		return SearchOutput{CWD: ws.Root, Matches: matches, Truncated: truncated}, err
 	}
+	if filepath.IsAbs(input.Path) {
+		reader, path, err := r.absoluteReader(ws, input.Path)
+		if err != nil {
+			return SearchOutput{}, err
+		}
+		matches, truncated, err := reader.Search(input.Query, path, input.Glob, input.Regex, input.CaseSensitive, input.IncludeHidden, input.MaxResults)
+		return SearchOutput{CWD: ws.Root, Matches: matches, Truncated: truncated}, err
+	}
 	matches, truncated, err := ws.Search(input.Query, input.Path, input.Glob, input.Regex, input.CaseSensitive, input.IncludeHidden, input.MaxResults)
 	return SearchOutput{CWD: ws.Root, Matches: matches, Truncated: truncated}, err
 }
@@ -621,7 +676,12 @@ func (r *Registry) astGrep(_ context.Context, input AstGrepInput) (AstGrepOutput
 	return AstGrepOutput{CWD: ws.Root, Output: output}, err
 }
 
-func (r *Registry) astEdit(_ context.Context, input AstEditInput) (AstEditOutput, error) {
+func (r *Registry) astEdit(ctx context.Context, input AstEditInput) (AstEditOutput, error) {
+	if input.Apply {
+		if err := r.requireBuildMode(ctx, input.CWD, "ast_edit apply"); err != nil {
+			return AstEditOutput{}, err
+		}
+	}
 	ws, err := r.workspace(input.CWD)
 	if err != nil {
 		return AstEditOutput{}, err
@@ -654,42 +714,114 @@ func (r *Registry) astEdit(_ context.Context, input AstEditInput) (AstEditOutput
 	return AstEditOutput{CWD: ws.Root, Applied: input.Apply, Output: combined.String()}, nil
 }
 
-func (r *Registry) plan(_ context.Context, input PlanInput) (PlanOutput, error) {
+func (r *Registry) plan(ctx context.Context, input PlanInput) (PlanOutput, error) {
 	ws, err := r.workspace(input.CWD)
 	if err != nil {
 		return PlanOutput{}, err
 	}
-	if strings.TrimSpace(input.Task) == "" {
-		return PlanOutput{}, errors.New("task is required")
+	scope, err := r.workflowScope(ctx, input.CWD)
+	if err != nil {
+		return PlanOutput{}, err
+	}
+	op := strings.ToLower(strings.TrimSpace(input.Op))
+	if op == "" {
+		op = "draft"
+	}
+	state, err := r.loadWorkflowState(ctx, scope.ID)
+	if err != nil {
+		return PlanOutput{}, err
 	}
 	warnings := []string{}
-	if len(input.Evidence) == 0 {
+	if (op == "draft" || op == "start") && len(input.Evidence) == 0 {
 		warnings = append(warnings, "no evidence supplied; inspect files, commands, diagnostics, docs, or user constraints before executing")
 	}
-	var b strings.Builder
-	b.WriteString("# Plan\n\n")
-	writeSection(&b, "Goal", []string{strings.TrimSpace(input.Task)})
-	writeSection(&b, "Evidence", defaultList(input.Evidence, "Unknown: no inspected evidence supplied yet."))
-	writeSection(&b, "Constraints", defaultList(input.Constraints, "Unknown: inspect repo conventions, compatibility needs, validation requirements, and tool-call budget."))
-	writeSection(&b, "Approach", []string{
-		"Inspect the smallest relevant files, callers, tests, diagnostics, and tool availability.",
-		"Implement the smallest correct change that satisfies the request and preserves repository conventions.",
-		"Update or add tests/docs only where they directly prove or explain the change.",
-	})
-	writeSection(&b, "Validation", []string{
-		"Run the narrowest relevant check first.",
-		"Run broader tests, build, lint, or diagnostics when the changed surface warrants it.",
-		"If a check is unavailable, record the exact limitation and fallback evidence.",
-	})
-	writeSection(&b, "Risks", []string{"Unknown until implementation diff and validation results are reviewed."})
-	writeSection(&b, "Open Questions", []string{"None known. Ask only if a decision blocks correctness or materially changes the approach."})
-	writeSection(&b, "Ready State", []string{"ready if the evidence is sufficient; otherwise inspect before executing."})
-	markdown, truncated := limitMarkdown(b.String(), maxOrDefault(input.MaxChars, 8000))
+	saved := false
+	switch op {
+	case "draft":
+		if strings.TrimSpace(input.Task) == "" {
+			return PlanOutput{}, errors.New("task is required")
+		}
+		state.title = strings.TrimSpace(input.Task)
+		state.markdown = planMarkdown(input)
+	case "start":
+		if strings.TrimSpace(input.Task) == "" {
+			return PlanOutput{}, errors.New("task is required")
+		}
+		now := time.Now().UTC()
+		state.mode = "plan"
+		state.status = "draft"
+		state.planID = newPlanID(input.Task, now)
+		state.title = strings.TrimSpace(input.Task)
+		state.markdown = strings.TrimSpace(input.Markdown)
+		if state.markdown == "" {
+			state.markdown = planMarkdown(input)
+		}
+		state.created = now
+		state.updated = now
+		state.approvedAt = time.Time{}
+		state.builtAt = time.Time{}
+		saved = true
+	case "revise":
+		if err := validateActivePlan(input.PlanID, state); err != nil {
+			return PlanOutput{}, err
+		}
+		if strings.TrimSpace(input.Markdown) == "" {
+			return PlanOutput{}, errors.New("markdown is required for plan op=revise")
+		}
+		state.markdown = strings.TrimSpace(input.Markdown)
+		state.status = "draft"
+		state.mode = "plan"
+		state.updated = time.Now().UTC()
+		state.approvedAt = time.Time{}
+		state.builtAt = time.Time{}
+		saved = true
+	case "approve":
+		if err := validateActivePlan(input.PlanID, state); err != nil {
+			return PlanOutput{}, err
+		}
+		state.mode = "plan"
+		state.status = "approved"
+		state.approvedAt = time.Now().UTC()
+		state.updated = state.approvedAt
+		saved = true
+	case "build":
+		if err := validateActivePlan(input.PlanID, state); err != nil {
+			return PlanOutput{}, err
+		}
+		if state.status != "approved" && state.status != "building" {
+			return PlanOutput{}, errors.New("plan must be approved before build mode")
+		}
+		state.mode = "build"
+		state.status = "building"
+		state.builtAt = time.Now().UTC()
+		state.updated = state.builtAt
+		saved = true
+	case "status":
+	case "reset":
+		state = defaultWorkflowState()
+		state.updated = time.Now().UTC()
+		saved = true
+	default:
+		return PlanOutput{}, errors.New("plan op must be draft, start, revise, status, approve, build, or reset")
+	}
+	if saved {
+		if err := r.saveWorkflowState(ctx, scope.ID, state); err != nil {
+			return PlanOutput{}, err
+		}
+	}
+	markdown, truncated := limitMarkdown(state.markdown, maxOrDefault(input.MaxChars, 8000))
 	if truncated {
 		warnings = append(warnings, "plan truncated to max_chars")
 	}
 	sections := []string{"Goal", "Evidence", "Constraints", "Approach", "Validation", "Risks", "Open Questions", "Ready State"}
-	return PlanOutput{CWD: ws.Root, Markdown: markdown, Chars: len(markdown), Sections: sections, Warnings: warnings}, nil
+	out := PlanOutput{CWD: ws.Root, Op: op, Mode: state.mode, Status: state.status, PlanID: state.planID, Title: state.title, Markdown: markdown, Chars: len(markdown), Sections: sections, Warnings: warnings}
+	if !state.approvedAt.IsZero() {
+		out.ApprovedAt = state.approvedAt.Format(time.RFC3339)
+	}
+	if !state.builtAt.IsZero() {
+		out.BuiltAt = state.builtAt.Format(time.RFC3339)
+	}
+	return out, nil
 }
 
 func (r *Registry) handoff(ctx context.Context, input HandoffInput) (HandoffOutput, error) {
@@ -793,6 +925,15 @@ func (r *Registry) review(ctx context.Context, input ReviewInput) (ReviewOutput,
 }
 
 func (r *Registry) todo(ctx context.Context, input TodoInput) (TodoOutput, error) {
+	op := strings.ToLower(strings.TrimSpace(input.Op))
+	if op == "" {
+		op = "view"
+	}
+	if op != "view" {
+		if err := r.requireBuildMode(ctx, input.CWD, "todo "+op); err != nil {
+			return TodoOutput{}, err
+		}
+	}
 	scope, err := r.todoScope(ctx, input.CWD)
 	if err != nil {
 		return TodoOutput{}, err
@@ -807,7 +948,6 @@ func (r *Registry) todo(ctx context.Context, input TodoInput) (TodoOutput, error
 	next := cloneTodos(previous)
 	var completed []string
 	var warnings []string
-	op := strings.ToLower(strings.TrimSpace(input.Op))
 	switch op {
 	case "set":
 		next, warnings, err = normalizeTodoSet(input.Todos)
@@ -949,6 +1089,116 @@ func (r *Registry) todoScope(ctx context.Context, cwd string) (todoScope, error)
 	return todoScope{ID: idForPath(canonical), Root: canonical}, nil
 }
 
+func (r *Registry) workflowScope(ctx context.Context, cwd string) (todoScope, error) {
+	return r.todoScope(ctx, cwd)
+}
+
+func defaultWorkflowState() *workflowState {
+	return &workflowState{mode: "build", status: "idle"}
+}
+
+func (r *Registry) loadWorkflowState(ctx context.Context, scopeID string) (*workflowState, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.workflowCache == nil {
+		r.workflowCache = make(map[string]*workflowState)
+	}
+	if state, ok := r.workflowCache[scopeID]; ok {
+		return state, nil
+	}
+	state := defaultWorkflowState()
+	if r.Store != nil {
+		record, ok, err := r.Store.Workflow(ctx, scopeID)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			state = &workflowState{mode: record.Mode, status: record.Status, planID: record.PlanID, title: record.Title, markdown: record.Markdown, created: record.CreatedAt, updated: record.UpdatedAt, approvedAt: record.ApprovedAt, builtAt: record.BuiltAt}
+		}
+	}
+	r.workflowCache[scopeID] = state
+	return state, nil
+}
+
+func (r *Registry) saveWorkflowState(ctx context.Context, scopeID string, state *workflowState) error {
+	if state.mode == "" {
+		state.mode = "build"
+	}
+	if state.status == "" {
+		state.status = "idle"
+	}
+	r.mu.Lock()
+	if r.workflowCache == nil {
+		r.workflowCache = make(map[string]*workflowState)
+	}
+	r.workflowCache[scopeID] = state
+	r.mu.Unlock()
+	if r.Store == nil {
+		return nil
+	}
+	return r.Store.SaveWorkflow(ctx, storage.WorkflowRecord{WorkspaceID: scopeID, Mode: state.mode, Status: state.status, PlanID: state.planID, Title: state.title, Markdown: state.markdown, CreatedAt: state.created, UpdatedAt: state.updated, ApprovedAt: state.approvedAt, BuiltAt: state.builtAt})
+}
+
+func (r *Registry) requireBuildMode(ctx context.Context, cwd, tool string) error {
+	scope, err := r.workflowScope(ctx, cwd)
+	if err != nil {
+		return err
+	}
+	state, err := r.loadWorkflowState(ctx, scope.ID)
+	if err != nil {
+		return err
+	}
+	if state.mode == "plan" {
+		return fmt.Errorf("%s is blocked in plan mode; call plan op=approve then plan op=build before mutating files, todos, jobs, or commands", tool)
+	}
+	return nil
+}
+
+func validateActivePlan(planID string, state *workflowState) error {
+	if strings.TrimSpace(state.planID) == "" {
+		return errors.New("no active plan; call plan op=start first")
+	}
+	if strings.TrimSpace(planID) != "" && planID != state.planID {
+		return fmt.Errorf("plan_id %q is not active", planID)
+	}
+	return nil
+}
+
+func newPlanID(task string, now time.Time) string {
+	slug := strings.ToLower(strings.TrimSpace(task))
+	slug = regexp.MustCompile(`[^a-z0-9]+`).ReplaceAllString(slug, "-")
+	slug = strings.Trim(slug, "-")
+	if len(slug) > 40 {
+		slug = strings.Trim(slug[:40], "-")
+	}
+	if slug == "" {
+		slug = "plan"
+	}
+	return fmt.Sprintf("%s-%s", now.UTC().Format("20060102150405"), slug)
+}
+
+func planMarkdown(input PlanInput) string {
+	var b strings.Builder
+	b.WriteString("# Plan\n\n")
+	writeSection(&b, "Goal", []string{strings.TrimSpace(input.Task)})
+	writeSection(&b, "Evidence", defaultList(input.Evidence, "Unknown: no inspected evidence supplied yet."))
+	writeSection(&b, "Constraints", defaultList(input.Constraints, "Unknown: inspect repo conventions, compatibility needs, validation requirements, and tool-call budget."))
+	writeSection(&b, "Approach", []string{
+		"Inspect the smallest relevant files, callers, tests, diagnostics, and tool availability.",
+		"Implement the smallest correct change that satisfies the request and preserves repository conventions.",
+		"Update or add tests/docs only where they directly prove or explain the change.",
+	})
+	writeSection(&b, "Validation", []string{
+		"Run the narrowest relevant check first.",
+		"Run broader tests, build, lint, or diagnostics when the changed surface warrants it.",
+		"If a check is unavailable, record the exact limitation and fallback evidence.",
+	})
+	writeSection(&b, "Risks", []string{"Unknown until implementation diff and validation results are reviewed."})
+	writeSection(&b, "Open Questions", []string{"None known. Ask only if a decision blocks correctness or materially changes the approach."})
+	writeSection(&b, "Ready State", []string{"ready if the evidence is sufficient; otherwise inspect before executing."})
+	return b.String()
+}
+
 func gitRepoRoot(ctx context.Context, cwd string) (string, bool) {
 	bin, err := exec.LookPath("git")
 	if err != nil {
@@ -974,7 +1224,12 @@ func idForPath(path string) string {
 	return hex.EncodeToString(sum[:8])
 }
 
-func (r *Registry) lsp(_ context.Context, input LSPInput) (lsp.Result, error) {
+func (r *Registry) lsp(ctx context.Context, input LSPInput) (lsp.Result, error) {
+	if input.Apply || strings.EqualFold(input.Action, "rename") || strings.EqualFold(input.Action, "rename_file") {
+		if err := r.requireBuildMode(ctx, input.CWD, "lsp "+input.Action); err != nil {
+			return lsp.Result{}, err
+		}
+	}
 	ws, err := r.workspace(input.CWD)
 	if err != nil {
 		return lsp.Result{}, err
@@ -990,7 +1245,10 @@ func (r *Registry) lsp(_ context.Context, input LSPInput) (lsp.Result, error) {
 	})
 }
 
-func (r *Registry) bash(_ context.Context, input BashInput) (proc.RunResult, error) {
+func (r *Registry) bash(ctx context.Context, input BashInput) (proc.RunResult, error) {
+	if err := r.requireBuildMode(ctx, input.CWD, "bash"); err != nil {
+		return proc.RunResult{}, err
+	}
 	ws, err := r.workspace(input.CWD)
 	if err != nil {
 		return proc.RunResult{}, err
@@ -1005,9 +1263,13 @@ func (r *Registry) bash(_ context.Context, input BashInput) (proc.RunResult, err
 	}, yield)
 }
 
-func (r *Registry) job(_ context.Context, input JobInput) (JobOutput, error) {
-	switch strings.ToLower(strings.TrimSpace(input.Action)) {
+func (r *Registry) job(ctx context.Context, input JobInput) (JobOutput, error) {
+	action := strings.ToLower(strings.TrimSpace(input.Action))
+	switch action {
 	case "start":
+		if err := r.requireBuildMode(ctx, input.CWD, "job start"); err != nil {
+			return JobOutput{}, err
+		}
 		ws, err := r.workspace(input.CWD)
 		if err != nil {
 			return JobOutput{}, err
@@ -1024,11 +1286,17 @@ func (r *Registry) job(_ context.Context, input JobInput) (JobOutput, error) {
 		processes := r.Processes.List()
 		return JobOutput{Action: "list", Processes: processes, Count: len(processes)}, nil
 	case "write":
+		if err := r.requireBuildMode(ctx, input.CWD, "job write"); err != nil {
+			return JobOutput{}, err
+		}
 		if err := r.Processes.WriteStdin(input.ID, input.Input, input.CloseAfter); err != nil {
 			return JobOutput{}, err
 		}
 		return JobOutput{Action: "write", Written: len(input.Input), Done: true}, nil
 	case "cancel":
+		if err := r.requireBuildMode(ctx, input.CWD, "job cancel"); err != nil {
+			return JobOutput{}, err
+		}
 		if err := r.Processes.Cancel(input.ID); err != nil {
 			return JobOutput{}, err
 		}
@@ -1126,6 +1394,24 @@ func readAbsoluteFile(abs string, startLine, endLine int, mode string, maxFileBy
 func treeAbsolute(abs string, depth, maxEntries int, includeHidden bool, maxFileBytes int64, maxSearchResults, maxTreeEntries int) ([]workspace.TreeEntry, bool, error) {
 	reader := &workspace.Workspace{Root: abs, MaxFileBytes: maxFileBytes, MaxSearchResults: maxSearchResults, MaxTreeEntries: maxTreeEntries}
 	return reader.Tree(".", depth, maxEntries, includeHidden)
+}
+
+func (r *Registry) absoluteReader(ws *workspace.Workspace, path string) (*workspace.Workspace, string, error) {
+	abs, _, err := r.resolveReadPath(ws, path)
+	if err != nil {
+		return nil, "", err
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return nil, "", err
+	}
+	reader := &workspace.Workspace{MaxFileBytes: r.MaxFileBytes, MaxSearchResults: r.MaxSearchResults, MaxTreeEntries: r.MaxTreeEntries}
+	if info.IsDir() {
+		reader.Root = abs
+		return reader, ".", nil
+	}
+	reader.Root = filepath.Dir(abs)
+	return reader, filepath.Base(abs), nil
 }
 
 func (r *Registry) instructionFiles(ctx context.Context, cwd string) ([]InstructionFile, []string, error) {

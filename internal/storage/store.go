@@ -36,6 +36,19 @@ type TodoRecord struct {
 	UpdatedAt time.Time
 }
 
+type WorkflowRecord struct {
+	WorkspaceID string
+	Mode        string
+	Status      string
+	PlanID      string
+	Title       string
+	Markdown    string
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
+	ApprovedAt  time.Time
+	BuiltAt     time.Time
+}
+
 func Open(stateDir string) (*Store, error) {
 	stateDir = strings.TrimSpace(stateDir)
 	if stateDir == "" {
@@ -97,6 +110,19 @@ func (s *Store) init(ctx context.Context) error {
 			updated_at INTEGER NOT NULL,
 			FOREIGN KEY(workspace_id) REFERENCES workspaces(id)
 		)`,
+		`CREATE TABLE IF NOT EXISTS workflow (
+			workspace_id TEXT PRIMARY KEY,
+			mode TEXT NOT NULL DEFAULT 'build',
+			status TEXT NOT NULL DEFAULT 'idle',
+			plan_id TEXT NOT NULL DEFAULT '',
+			title TEXT NOT NULL DEFAULT '',
+			markdown TEXT NOT NULL DEFAULT '',
+			created_at INTEGER NOT NULL DEFAULT 0,
+			updated_at INTEGER NOT NULL DEFAULT 0,
+			approved_at INTEGER NOT NULL DEFAULT 0,
+			built_at INTEGER NOT NULL DEFAULT 0,
+			FOREIGN KEY(workspace_id) REFERENCES workspaces(id)
+		)`,
 	} {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("initialize sqlite schema: %w", err)
@@ -110,6 +136,62 @@ func (s *Store) init(ctx context.Context) error {
 	}
 	_, _ = s.db.ExecContext(ctx, `UPDATE todos SET created_at = updated_at WHERE created_at = 0`)
 	return s.SetMeta(ctx, "schema_version", fmt.Sprint(schemaVersion))
+}
+
+func (s *Store) SaveWorkflow(ctx context.Context, record WorkflowRecord) error {
+	record.WorkspaceID = strings.TrimSpace(record.WorkspaceID)
+	if record.WorkspaceID == "" {
+		return errors.New("workspace id is required")
+	}
+	if strings.TrimSpace(record.Mode) == "" {
+		record.Mode = "build"
+	}
+	if strings.TrimSpace(record.Status) == "" {
+		record.Status = "idle"
+	}
+	now := time.Now().UTC().Unix()
+	created := record.CreatedAt.Unix()
+	if record.CreatedAt.IsZero() {
+		created = now
+	}
+	approved := int64(0)
+	if !record.ApprovedAt.IsZero() {
+		approved = record.ApprovedAt.Unix()
+	}
+	built := int64(0)
+	if !record.BuiltAt.IsZero() {
+		built = record.BuiltAt.Unix()
+	}
+	_, err := s.db.ExecContext(ctx, `INSERT INTO workflow (workspace_id, mode, status, plan_id, title, markdown, created_at, updated_at, approved_at, built_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(workspace_id) DO UPDATE SET mode = excluded.mode, status = excluded.status, plan_id = excluded.plan_id, title = excluded.title, markdown = excluded.markdown, updated_at = excluded.updated_at, approved_at = excluded.approved_at, built_at = excluded.built_at`,
+		record.WorkspaceID, record.Mode, record.Status, record.PlanID, record.Title, record.Markdown, created, now, approved, built)
+	return err
+}
+
+func (s *Store) Workflow(ctx context.Context, workspaceID string) (WorkflowRecord, bool, error) {
+	var record WorkflowRecord
+	var created, updated, approved, built int64
+	err := s.db.QueryRowContext(ctx, `SELECT workspace_id, mode, status, plan_id, title, markdown, created_at, updated_at, approved_at, built_at FROM workflow WHERE workspace_id = ?`, workspaceID).
+		Scan(&record.WorkspaceID, &record.Mode, &record.Status, &record.PlanID, &record.Title, &record.Markdown, &created, &updated, &approved, &built)
+	if errors.Is(err, sql.ErrNoRows) {
+		return WorkflowRecord{}, false, nil
+	}
+	if err != nil {
+		return WorkflowRecord{}, false, err
+	}
+	record.CreatedAt = unixTime(created)
+	record.UpdatedAt = unixTime(updated)
+	record.ApprovedAt = unixTime(approved)
+	record.BuiltAt = unixTime(built)
+	return record, true, nil
+}
+
+func unixTime(value int64) time.Time {
+	if value == 0 {
+		return time.Time{}
+	}
+	return time.Unix(value, 0).UTC()
 }
 
 func (s *Store) SaveTodoJSON(ctx context.Context, workspaceID, data, status string) error {

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestOpenInitializesSQLiteStore(t *testing.T) {
@@ -87,5 +88,29 @@ func TestTodoJSONPersistsByWorkspace(t *testing.T) {
 	}
 	if !ok || recorded.Data != `[{"phase":"Build"}]` || recorded.Status != "active" || recorded.UpdatedAt.IsZero() {
 		t.Fatalf("unexpected todo record: %#v ok=%v", recorded, ok)
+	}
+}
+
+func TestWorkflowPersistsByWorkspace(t *testing.T) {
+	store, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	workspace := t.TempDir()
+	record, err := store.TouchWorkspace(context.Background(), workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	approved := time.Now().UTC().Truncate(time.Second)
+	if err := store.SaveWorkflow(context.Background(), WorkflowRecord{WorkspaceID: record.ID, Mode: "plan", Status: "approved", PlanID: "plan-1", Title: "Ship", Markdown: "# Plan", ApprovedAt: approved}); err != nil {
+		t.Fatal(err)
+	}
+	loaded, ok, err := store.Workflow(context.Background(), record.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || loaded.Mode != "plan" || loaded.Status != "approved" || loaded.PlanID != "plan-1" || loaded.Markdown != "# Plan" || loaded.ApprovedAt.IsZero() || loaded.UpdatedAt.IsZero() {
+		t.Fatalf("unexpected workflow record: %#v ok=%v", loaded, ok)
 	}
 }

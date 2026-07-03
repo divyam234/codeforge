@@ -7,20 +7,20 @@ It uses the official `github.com/modelcontextprotocol/go-sdk` and runs as a stre
 ## Recommended Workflow
 
 ```text
-workspace
+workspace bootstrap
        ↓
-read / find / search / ast_grep / lsp / todo
+read / find / search / ast_grep / lsp / todo view
        ↓
-plan / handoff when coordination is needed
+plan op=start for risky work → approve → plan op=build
        ↓
-edit / ast_edit / write
+todo / edit / ast_edit / write
        ↓
 bash → completed inline or job poll after promotion
        ↓
 review → final response
 ```
 
-CodeForge is cwd-scoped. Pass `cwd` explicitly when working in a subdirectory. There is no project selection workflow; `plan`, `handoff`, and `review` are formatting/coordination helpers, while `todo` is the persisted execution state. Todos are scoped from `cwd` to the containing Git repository root when available, otherwise to the resolved `cwd`.
+CodeForge is cwd-scoped. Pass `cwd` explicitly when working in a subdirectory. There is no project selection workflow. `plan` is the persisted plan/build workflow gate, `todo` is persisted execution state, and `handoff`/`review` produce coordination summaries. Todos and workflow mode are scoped from `cwd` to the containing Git repository root when available, otherwise to the resolved `cwd`.
 
 ## Tool Surface
 
@@ -34,15 +34,16 @@ CodeForge is cwd-scoped. Pass `cwd` explicitly when working in a subdirectory. T
 | `search` | Search text files and zip entries with literal or regex matching and line hashes. |
 | `ast_grep` | Search code structurally using the external `ast-grep` executable. |
 | `ast_edit` | Preview or apply structural rewrites using the external `ast-grep` executable. |
-| `plan` | Produce an evidence-backed plan with goal, evidence, constraints, approach, validation, risks, open questions, and ready state. |
+| `plan` | Draft plans, enter read-only plan mode, approve plans, and switch to build mode for execution. |
 | `handoff` | Generate a compact ChatGPT Web or peer-review packet with task, repo state, todo state, optional diff stat, optional diagnostics, and reviewer ask. |
 | `review` | Summarize git status, diff stat, todo state, validation evidence, and warnings before a final response. |
 | `lsp` | Inspect language-tooling status/capabilities and run CLI-backed diagnostics. |
-| `todo` | Maintain a repo/cwd-persisted ordered phase/task todo list with status, timestamps, and archive/clear lifecycle. |
-
-`todo` supports OpenCode-style full-list replacement with `op=set` and `todos=[{content,status,priority,phase}]`. It also returns structured recoverable errors for model-correctable input mistakes. Check `applied`; when it is `false`, use `error.code` and `error.hint` to retry. `todo op=init` automatically merges duplicate phases and reports warnings.
 | `bash` | Run a command in cwd; long commands are promoted to retained jobs. |
 | `job` | Start, poll, list, write stdin, cancel, or forget retained jobs. |
+
+`plan op=start` enters read-only plan mode. In plan mode, `read`, `find`, and `search` can inspect absolute paths read-only, while `write`, `edit`, applied `ast_edit`, mutating `todo`, mutating `lsp`, `bash`, and mutating `job` actions are blocked until `plan op=approve` then `plan op=build` switch the scope to build mode. `plan op=draft` preserves the old stateless plan output behavior.
+
+`todo` supports OpenCode-style full-list replacement with `op=set` and `todos=[{content,status,priority,phase}]`. It also returns structured recoverable errors for model-correctable input mistakes. Check `applied`; when it is `false`, use `error.code` and `error.hint` to retry. `todo op=init` automatically merges duplicate phases and reports warnings.
 
 Every tool is registered through the Go SDK's generic `mcp.AddTool`. Input and output JSON Schemas are inferred from Go structs, arguments and outputs are validated, and successful calls include MCP `structuredContent`.
 
@@ -62,8 +63,8 @@ Set `CODEFORGE_API_KEY` to require authentication on `/mcp` and `/tools/*`. Use 
 
 | Profile | Tools | `readOnlyHint` | `destructiveHint` | `idempotentHint` | `openWorldHint` |
 |---|---|---:|---:|---:|---:|
-| Local read | `workspace`, `read`, `find`, `search`, `ast_grep`, `plan`, `handoff`, `review` | `true` | `false` | `true` | `false` |
-| Local write | `write`, `edit`, `ast_edit`, `lsp`, `todo` | `false` | `false` | `false` | `false` |
+| Local read | `workspace`, `read`, `find`, `search`, `ast_grep`, `handoff`, `review` | `true` | `false` | `true` | `false` |
+| Local write | `plan`, `write`, `edit`, `ast_edit`, `lsp`, `todo` | `false` | `false` | `false` | `false` |
 | Command/job | `bash`, `job` | `false` | `false` | `false` | `true` |
 
 These annotations describe capabilities to the MCP client; command execution remains governed by CodeForge configuration and the host environment.
@@ -201,7 +202,7 @@ CodeForge initializes a SQLite database at:
 CODEFORGE_STATE_DIR/codeforge.db
 ```
 
-The database currently stores schema metadata, known workspace records, and repo/cwd todo state. Todo state is keyed by the containing Git repository root for the provided `cwd`; outside Git, it is keyed by the resolved `cwd`. It includes status/timestamps, and archived or cleared todos are not restored as active work. It uses foreign keys, a busy timeout, and WAL mode.
+The database currently stores schema metadata, known workspace records, repo/cwd todo state, and repo/cwd workflow mode/active plan state. Todo and workflow state are keyed by the containing Git repository root for the provided `cwd`; outside Git, they are keyed by the resolved `cwd`. Todos include status/timestamps, and archived or cleared todos are not restored as active work. It uses foreign keys, a busy timeout, and WAL mode.
 
 ## Configuration
 

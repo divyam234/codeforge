@@ -1,0 +1,46 @@
+version: 2
+
+project_name: codeforge
+
+before:
+  hooks:
+    - go test ./...
+
+builds:
+  - id: codeforge
+    main: ./cmd/codeforge-mcp
+    binary: codeforge
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{ .Version }}
+    goos:
+      - linux
+    goarch:
+      - amd64
+      - arm64
+
+archives:
+  - id: codeforge
+    ids:
+      - codeforge
+    name_template: >-
+      {{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}
+
+checksum:
+  name_template: checksums.txt
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - '^docs:'
+      - '^test:'
+      - '^chore:'
+      - '^ci:'
+
+release:
+  draft: false
+  prerelease: auto

@@ -16,7 +16,7 @@ import (
 	"github.com/divyam234/codeforge-mcp/internal/tools"
 )
 
-const version = "0.6.1"
+var version = "0.6.4"
 
 func main() {
 	if versionRequested(os.Args[1:]) {
@@ -62,7 +62,7 @@ func run() int {
 	server := mcp.NewServer(
 		"CodeForge MCP",
 		version,
-		"Act as the coding agent. For substantial work or cwd/repo changes, start with workspace action=bootstrap to load AGENTS.md and skill summaries. Use read/find/search to inspect, edit with hashline anchors, write for new files or full rewrites, bash for commands, and job only for retained background work. Prefer explicit cwd outside the default workspace root. Finish after relevant validation and review.",
+		"Act as the coding agent. For substantial work or cwd/repo changes, start with workspace action=bootstrap to load AGENTS.md and skill summaries. Use plan op=start for risky work, approve/build before mutations, read/find/search to inspect, edit with hashline anchors, write for new files or full rewrites, bash for commands, and job only for retained background work. Prefer explicit cwd outside the default workspace root. Finish after validation and review.",
 		logger,
 	)
 	server.SetAPIKey(cfg.APIKey)

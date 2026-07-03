@@ -1,6 +1,6 @@
 set dotenv-load := true
 
-APP := "codeforge-mcp"
+APP := "codeforge"
 MAIN := "./cmd/codeforge-mcp"
 DIST := "dist"
 VERSION := env_var_or_default("VERSION", "dev")

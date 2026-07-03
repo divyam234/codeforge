@@ -167,7 +167,7 @@ func TestToolAnnotationsMatchHarnessCapabilities(t *testing.T) {
 		"find":      {readOnly: true, idempotent: true},
 		"search":    {readOnly: true, idempotent: true},
 		"ast_grep":  {readOnly: true, idempotent: true},
-		"plan":      {readOnly: true, idempotent: true},
+		"plan":      {},
 		"handoff":   {readOnly: true, idempotent: true},
 		"review":    {readOnly: true, idempotent: true},
 		"write":     {},
@@ -404,6 +404,14 @@ func TestReadAllowsAbsolutePathsButMutationsStaySandboxed(t *testing.T) {
 	dir := call(t, session, "read", map[string]any{"path": outside, "depth": 1}).StructuredContent.(map[string]any)
 	if dir["type"] != "directory" || len(dir["entries"].([]any)) != 1 {
 		t.Fatalf("absolute directory read failed: %#v", dir)
+	}
+	found := call(t, session, "find", map[string]any{"path": outside, "pattern": "**/*.md"}).StructuredContent.(map[string]any)
+	if len(found["paths"].([]any)) != 1 {
+		t.Fatalf("absolute find failed: %#v", found)
+	}
+	searched := call(t, session, "search", map[string]any{"path": outside, "query": "read me"}).StructuredContent.(map[string]any)
+	if len(searched["matches"].([]any)) != 1 {
+		t.Fatalf("absolute search failed: %#v", searched)
 	}
 	callError(t, session, "write", map[string]any{"path": filepath.Join(outside, "write.md"), "content": "nope"})
 	callError(t, session, "edit", map[string]any{"path": filePath, "snapshot": "bad", "edits": []any{map[string]any{"mode": "replace", "start_line": 1, "start_hash": "bad", "replacement": "nope"}}})
@@ -677,6 +685,44 @@ func TestPlanHandoffAndReviewCoordinationTools(t *testing.T) {
 	if !strings.Contains(review["markdown"].(string), "go test ./... passed") {
 		t.Fatalf("unexpected review output: %#v", review)
 	}
+}
+
+func TestPlanBuildModeGatesMutatingTools(t *testing.T) {
+	registry, _ := testRegistry(t)
+	session := connectRegistry(t, registry)
+	started := call(t, session, "plan", map[string]any{"op": "start", "task": "Gate mutations", "evidence": []any{"test request"}}).StructuredContent.(map[string]any)
+	if started["mode"] != "plan" || started["status"] != "draft" || started["plan_id"] == "" {
+		t.Fatalf("unexpected started plan: %#v", started)
+	}
+	info := call(t, session, "workspace", map[string]any{}).StructuredContent.(map[string]any)
+	if info["workflow_mode"] != "plan" || info["active_plan_id"] != started["plan_id"] {
+		t.Fatalf("workspace did not expose workflow state: %#v", info)
+	}
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "notes.md"), []byte("plan mode read access\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	call(t, session, "read", map[string]any{"path": ".", "depth": 1})
+	call(t, session, "read", map[string]any{"path": outside, "depth": 1})
+	call(t, session, "find", map[string]any{"path": outside, "pattern": "**/*.md"})
+	call(t, session, "search", map[string]any{"path": outside, "query": "plan mode"})
+	callError(t, session, "write", map[string]any{"path": "blocked.txt", "content": "no"})
+	callError(t, session, "write", map[string]any{"path": filepath.Join(outside, "blocked.txt"), "content": "no"})
+	callError(t, session, "todo", map[string]any{"op": "set", "todos": []any{map[string]any{"content": "blocked", "status": "pending"}}})
+	view := call(t, session, "todo", map[string]any{"op": "view"}).StructuredContent.(map[string]any)
+	if view["status"] != "active" {
+		t.Fatalf("todo view should remain available: %#v", view)
+	}
+	callError(t, session, "bash", map[string]any{"command": "true"})
+	approved := call(t, session, "plan", map[string]any{"op": "approve", "plan_id": started["plan_id"]}).StructuredContent.(map[string]any)
+	if approved["mode"] != "plan" || approved["status"] != "approved" || approved["approved_at"] == "" {
+		t.Fatalf("unexpected approved plan: %#v", approved)
+	}
+	built := call(t, session, "plan", map[string]any{"op": "build", "plan_id": started["plan_id"]}).StructuredContent.(map[string]any)
+	if built["mode"] != "build" || built["status"] != "building" || built["built_at"] == "" {
+		t.Fatalf("unexpected build plan: %#v", built)
+	}
+	call(t, session, "write", map[string]any{"path": "allowed.txt", "content": "yes"})
 }
 
 func TestPromptContainsCoordinationGuidance(t *testing.T) {
