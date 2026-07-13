@@ -63,7 +63,7 @@ func run() int {
 	server := mcp.NewServer(
 		"CodeForge",
 		version,
-		"Use CodeForge for workspace-scoped software engineering. For substantial work or cwd changes, first call workspace action=bootstrap once. Use find for unknown paths, search for text, ast_grep for syntax, and read for an exact path. Before changing an existing file, call read mode=hashline, then edit with that snapshot and its line hashes; use write only for new files or intentional full replacement. Use bash for normal commands and job only to poll or control retained background work. For risky work use plan start, approve, then build. Validate changes and call review before finishing substantial work.",
+		"Use CodeForge for workspace-scoped software engineering. For substantial work or cwd changes, call workspace to inspect operational state and instructions to load applicable AGENTS.md files. Use find for unknown paths, search for text, ast_grep for syntax, and read for an exact path. Before changing an existing file, call read mode=hashline, then edit with that snapshot and its line hashes; use write only for new files or intentional full replacement. Use bash for normal commands and job only to poll or control retained background work. For risky work use plan start, approve, then build. Validate changes before finishing substantial work.",
 		logger,
 	)
 	if !cfg.OAuthEnabled() {

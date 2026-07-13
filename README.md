@@ -1,13 +1,13 @@
 # CodeForge
 
-CodeForge is a compact, model-neutral coding harness written in Go. ChatGPT or another MCP client performs the reasoning; CodeForge exposes typed workspace, read/write/edit, search, AST, planning, handoff, review, todo, command, job, and SQLite-backed runtime-state tools.
+CodeForge is a compact, model-neutral coding harness written in Go. ChatGPT or another MCP client performs the reasoning; CodeForge exposes typed workspace, instruction, read/write/edit, search, AST, planning, todo, command, job, and SQLite-backed runtime-state tools.
 
-It uses the official `github.com/modelcontextprotocol/go-sdk` and runs as a streamable HTTP MCP server on port 8080. The HTTP server also exposes built-in OpenAPI and REST tool-call endpoints, so a separate MCP-to-OpenAPI proxy is not required. Logs go to stderr.
+It uses the official `github.com/modelcontextprotocol/go-sdk` and runs as a streamable HTTP MCP server on port 8080. Logs go to stderr.
 
 ## Recommended Workflow
 
 ```text
-workspace bootstrap
+workspace + instructions
        ↓
 read / find / search / ast_grep / lsp / todo view
        ↓
@@ -17,16 +17,17 @@ todo / edit / ast_edit / write
        ↓
 bash → completed inline or job poll after promotion
        ↓
-review → final response
+validation → final response
 ```
 
-CodeForge is cwd-scoped. Pass `cwd` explicitly when working in a subdirectory. There is no project selection workflow. `plan` is the persisted plan/build workflow gate, `todo` is persisted execution state, and `handoff`/`review` produce coordination summaries. Todos and workflow mode are scoped from `cwd` to the containing Git repository root when available, otherwise to the resolved `cwd`.
+CodeForge is cwd-scoped. Pass `cwd` explicitly when working in a subdirectory. There is no project selection workflow. `plan` is the persisted plan/build workflow gate and `todo` is persisted execution state. Todos and workflow mode are scoped from `cwd` to the containing Git repository root when available, otherwise to the resolved `cwd`.
 
 ## Tool Surface
 
 | Tool | Purpose |
 |---|---|
-| `workspace` | Inspect workspace root, resolved cwd, command policy, state DB, AGENTS.md instructions, and `.agents` skills. |
+| `workspace` | Inspect workspace root, resolved cwd, command policy, state DB, and workflow state. |
+| `instructions` | Load applicable AGENTS.md files in broad-to-specific scope order. |
 | `read` | Read files, directories, zip entries, SQLite tables/queries, notebooks, URLs, and `workspace://` paths. PDFs are supported when `pdftotext` is installed. |
 | `write` | Atomically create or replace a UTF-8 file, zip entry, or SQLite row. |
 | `edit` | Apply hash-anchored line edits against a `read` snapshot. |
@@ -35,8 +36,6 @@ CodeForge is cwd-scoped. Pass `cwd` explicitly when working in a subdirectory. T
 | `ast_grep` | Search code structurally using the external `ast-grep` executable. |
 | `ast_edit` | Preview or apply structural rewrites using the external `ast-grep` executable. |
 | `plan` | Draft plans, enter read-only plan mode, approve plans, and switch to build mode for execution. |
-| `handoff` | Generate a compact ChatGPT Web or peer-review packet with task, repo state, todo state, optional diff stat, optional diagnostics, and reviewer ask. |
-| `review` | Summarize git status, diff stat, todo state, validation evidence, and warnings before a final response. |
 | `lsp` | Inspect language-tooling status/capabilities and run CLI-backed diagnostics. |
 | `bash` | Run a command in cwd; long commands are promoted to retained jobs. |
 | `job` | Start, poll, list, write stdin, cancel, or forget retained jobs. |
@@ -47,17 +46,15 @@ CodeForge is cwd-scoped. Pass `cwd` explicitly when working in a subdirectory. T
 
 Every tool is registered through the Go SDK's generic `mcp.AddTool`. Input and output JSON Schemas are inferred from Go structs, arguments and outputs are validated, and successful calls include MCP `structuredContent`.
 
-## Built-In OpenAPI
+## HTTP Endpoint
 
 The HTTP server exposes:
 
 | Endpoint | Purpose |
 |---|---|
 | `POST /mcp` | Streamable HTTP MCP endpoint. |
-| `GET /openapi.json` | OpenAPI 3.1 document generated from the registered tools. |
-| `POST /tools/{tool_name}` | REST-style JSON call for a registered tool. |
 
-For clients that support static credentials, set `CODEFORGE_API_KEY` to require `Authorization: Bearer <key>` or `X-API-Key: <key>` on `/mcp` and `/tools/*`. `/openapi.json` remains public in this legacy mode. If no authentication variables are configured, HTTP authentication is disabled.
+For clients that support static credentials, set `CODEFORGE_API_KEY` to require `Authorization: Bearer <key>` or `X-API-Key: <key>` on the HTTP server. If no authentication variables are configured, HTTP authentication is disabled.
 
 ### ChatGPT OAuth
 
@@ -74,16 +71,15 @@ export CODEFORGE_OAUTH_CLIENT_ID='codeforge-chatgpt' # optional default
 
 In ChatGPT Developer mode, create an OAuth MCP app using `${CODEFORGE_PUBLIC_URL}/mcp`, the configured client ID, and no client secret. ChatGPT shows its exact callback URI while configuring the app; copy that value into `CODEFORGE_OAUTH_REDIRECT_URI`. On first authorization, CodeForge displays a browser login page where you enter `CODEFORGE_API_KEY`. The API key is not sent to ChatGPT.
 
-OAuth mode requires an externally reachable HTTPS URL. When enabled, direct API-key bearer access is disabled so it cannot bypass OAuth. The OAuth discovery endpoints and login/token endpoints remain public; MCP and REST tool calls require an audience-bound `codeforge:tools` access token.
+OAuth mode requires an externally reachable HTTPS URL. When enabled, direct API-key bearer access is disabled so it cannot bypass OAuth. The OAuth discovery endpoints and login/token endpoints remain public; MCP calls require an audience-bound `codeforge:tools` access token.
 
 ## Tool Annotations
 
 | Profile | Tools | `readOnlyHint` | `destructiveHint` | `idempotentHint` | `openWorldHint` |
 |---|---|---:|---:|---:|---:|
-| Local read | `workspace`, `find`, `search`, `ast_grep`, `handoff`, `review` | `true` | `false` | `true` | `false` |
+| Local read | `workspace`, `instructions`, `find`, `search`, `ast_grep` | `true` | `false` | `true` | `false` |
 | Read with network access | `read` | `true` | `false` | `true` | `true` |
-| Local mutation | `plan`, `write`, `edit`, `ast_edit`, `lsp`, `todo` | `false` | `true` | `false` | `false` |
-| Command/job | `bash`, `job` | `false` | `true` | `false` | `true` |
+| Local mutation | `plan`, `write`, `edit`, `ast_edit`, `lsp`, `todo`, `bash`, `job` | `false` | `false` | `false` | `false` |
 
 These annotations describe capabilities to the MCP client; command execution remains governed by CodeForge configuration and the host environment.
 
@@ -91,20 +87,7 @@ These annotations describe capabilities to the MCP client; command execution rem
 
 `CODEFORGE_WORKSPACE_ROOT` is the allowed workspace root. Relative `cwd` values resolve below that root. Absolute `cwd` values must also stay inside the root after symlink resolution. The `read` tool can inspect absolute file and directory paths outside the workspace; mutating tools such as `write`, `edit`, and `ast_edit` remain workspace-confined.
 
-`workspace` supports context-loading actions:
-
-- `action=info`: workspace root, resolved cwd, policies, and workflows.
-- `action=bootstrap`: load applicable `AGENTS.md` files plus skill summaries/triggers in one startup call.
-- `action=instructions`: load applicable `AGENTS.md` files from workspace/repo/ancestor directories in broad-to-specific order.
-- `action=skills`: list global and repo-local skills.
-- `action=skill name=<skill>`: load one skill in full.
-
-Skills use the `.agents` convention:
-
-- Global: `$HOME/.agents/skills/<name>/SKILL.md`
-- Repo-local: `<repo>/.agents/skills/<name>/SKILL.md`
-
-Repo-local skills override global skills with the same name. Skills are markdown instructions only; CodeForge does not execute skill hooks.
+`workspace` returns the workspace root, resolved cwd, policies, and workflow state. Use `instructions` to load applicable `AGENTS.md` files from workspace/repo/ancestor directories in broad-to-specific order.
 
 Example file read:
 

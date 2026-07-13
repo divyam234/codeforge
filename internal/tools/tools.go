@@ -93,48 +93,29 @@ type CWDInput struct {
 	CWD string `json:"cwd,omitempty" jsonschema:"Working directory. Relative paths resolve from the configured workspace root; absolute paths must stay inside it."`
 }
 
-type WorkspaceInput struct {
-	CWDInput
-	Action string `json:"action,omitempty" jsonschema:"Workspace action: info, bootstrap, instructions, skills, or skill. Defaults to info."`
-	Name   string `json:"name,omitempty" jsonschema:"Skill name for action=skill."`
+type WorkspaceOutput struct {
+	WorkspaceRoot   string   `json:"workspace_root"`
+	CWD             string   `json:"cwd"`
+	CommandPolicy   string   `json:"command_policy,omitempty"`
+	AllowedCommands []string `json:"allowed_commands,omitempty"`
+	StateDB         string   `json:"state_db,omitempty"`
+	DeleteEnabled   bool     `json:"delete_enabled,omitempty"`
+	EditingWorkflow string   `json:"editing_workflow,omitempty"`
+	CommandWorkflow string   `json:"command_workflow,omitempty"`
+	WorkflowMode    string   `json:"workflow_mode,omitempty"`
+	WorkflowStatus  string   `json:"workflow_status,omitempty"`
+	ActivePlanID    string   `json:"active_plan_id,omitempty"`
 }
 
-type WorkspaceOutput struct {
-	WorkspaceRoot   string            `json:"workspace_root"`
-	CWD             string            `json:"cwd"`
-	CommandPolicy   string            `json:"command_policy,omitempty"`
-	AllowedCommands []string          `json:"allowed_commands,omitempty"`
-	StateDB         string            `json:"state_db,omitempty"`
-	DeleteEnabled   bool              `json:"delete_enabled,omitempty"`
-	EditingWorkflow string            `json:"editing_workflow,omitempty"`
-	CommandWorkflow string            `json:"command_workflow,omitempty"`
-	WorkflowMode    string            `json:"workflow_mode,omitempty"`
-	WorkflowStatus  string            `json:"workflow_status,omitempty"`
-	ActivePlanID    string            `json:"active_plan_id,omitempty"`
-	Instructions    []InstructionFile `json:"instructions,omitempty"`
-	Skills          []SkillSummary    `json:"skills,omitempty"`
-	Skill           *SkillDetail      `json:"skill,omitempty"`
-	Warnings        []string          `json:"warnings,omitempty"`
+type InstructionsOutput struct {
+	CWD          string            `json:"cwd"`
+	Instructions []InstructionFile `json:"instructions"`
+	Warnings     []string          `json:"warnings,omitempty"`
 }
 
 type InstructionFile struct {
 	Path    string `json:"path"`
 	Scope   string `json:"scope"`
-	Content string `json:"content"`
-	Bytes   int    `json:"bytes"`
-}
-
-type SkillSummary struct {
-	Name        string   `json:"name"`
-	Description string   `json:"description,omitempty"`
-	Triggers    []string `json:"triggers,omitempty"`
-	Source      string   `json:"source"`
-	Path        string   `json:"path"`
-	Overrides   string   `json:"overrides,omitempty"`
-}
-
-type SkillDetail struct {
-	SkillSummary
 	Content string `json:"content"`
 	Bytes   int    `json:"bytes"`
 }
@@ -368,40 +349,6 @@ type PlanOutput struct {
 	Warnings   []string `json:"warnings,omitempty"`
 }
 
-type HandoffInput struct {
-	CWDInput
-	Task               string `json:"task" jsonschema:"Task to hand off for review or coordination."`
-	Question           string `json:"question,omitempty" jsonschema:"Specific reviewer ask, such as find risks or check validation gaps."`
-	MaxChars           int    `json:"max_chars,omitempty" jsonschema:"Maximum markdown characters to return. Defaults to 12000."`
-	IncludeDiff        bool   `json:"include_diff,omitempty" jsonschema:"Include git diff stat in addition to status."`
-	IncludeTodo        bool   `json:"include_todo,omitempty" jsonschema:"Include current todo state. Defaults to true."`
-	IncludeDiagnostics bool   `json:"include_diagnostics,omitempty" jsonschema:"Include CLI-backed LSP diagnostics when available."`
-}
-
-type HandoffOutput struct {
-	CWD      string   `json:"cwd"`
-	Packet   string   `json:"packet"`
-	Chars    int      `json:"chars"`
-	Included []string `json:"included"`
-	Omitted  []string `json:"omitted,omitempty"`
-	Warnings []string `json:"warnings,omitempty"`
-}
-
-type ReviewInput struct {
-	CWDInput
-	Validation []string `json:"validation,omitempty" jsonschema:"Validation commands and observed results to include in the final review."`
-	MaxChars   int      `json:"max_chars,omitempty" jsonschema:"Maximum markdown characters to return. Defaults to 10000."`
-}
-
-type ReviewOutput struct {
-	CWD       string   `json:"cwd"`
-	Markdown  string   `json:"markdown"`
-	Chars     int      `json:"chars"`
-	Warnings  []string `json:"warnings,omitempty"`
-	GitStatus string   `json:"git_status,omitempty"`
-	DiffStat  string   `json:"diff_stat,omitempty"`
-}
-
 type LSPInput struct {
 	CWDInput
 	Action  string `json:"action" jsonschema:"LSP action: status, capabilities, diagnostics, definition, references, hover, symbols, rename, rename_file, code_actions, type_definition, implementation, reload, or request."`
@@ -416,7 +363,8 @@ type LSPInput struct {
 }
 
 func (r *Registry) Register(server *mcp.Server) {
-	mcp.AddTool(server, readTool("workspace", "Inspect workspace", "Use this when you need the resolved cwd, workflow mode, repository instructions, or available skills. For substantial work call action=bootstrap once; do not use this to read ordinary source files."), r.workspaceInfo)
+	mcp.AddTool(server, readTool("workspace", "Inspect workspace", "Use this when you need the resolved cwd, workspace boundary, command policy, state database, or workflow mode. Do not use this to load repository instructions or read ordinary source files."), r.workspaceInfo)
+	mcp.AddTool(server, readTool("instructions", "Load repository instructions", "Use this to load applicable AGENTS.md files for a cwd in broad-to-specific scope order. Call it when starting substantial work or after changing cwd; do not use it to read ordinary documentation."), r.instructions)
 	mcp.AddTool(server, openWorldReadTool("read", "Read path or URL", "Use this when you know the exact file, directory, archive, database, notebook, PDF, or HTTP URL to inspect. Use mode=hashline before edit; do not use this to search unknown paths or content."), r.read)
 	mcp.AddTool(server, destructiveLocalTool("write", "Create or replace content", "Use this to create a new file or intentionally replace a complete file, archive entry, or SQLite row. For a small existing-file change use read(mode=hashline) followed by edit instead; provide expected_snapshot when replacing content."), r.write)
 	mcp.AddTool(server, destructiveLocalTool("edit", "Apply anchored file edits", "Use this for precise changes to an existing text file after read(mode=hashline). Supply the exact snapshot and line hashes from that read; do not guess anchors or use this for new files."), r.edit)
@@ -425,26 +373,28 @@ func (r *Registry) Register(server *mcp.Server) {
 	mcp.AddTool(server, readTool("ast_grep", "Search code syntax", "Use this when the request depends on code structure rather than text, such as finding function calls regardless of formatting. Requires ast-grep; use search for plain text and find for paths."), r.astGrep)
 	mcp.AddTool(server, destructiveLocalTool("ast_edit", "Rewrite code syntax", "Use this to preview or apply repeated structural code rewrites with ast-grep. Preview with apply=false first; do not use for a small anchored edit or when ast-grep is unavailable."), r.astEdit)
 	mcp.AddTool(server, destructiveLocalTool("plan", "Control plan and build mode", "Use this for risky work that needs a persisted plan or an explicit read-only planning gate. Follow start, revise if needed, approve, then build; use status to inspect state and do not call for small direct work."), r.plan)
-	mcp.AddTool(server, readTool("handoff", "Create reviewer handoff", "Use this when another ChatGPT conversation, agent, or reviewer needs a bounded packet of task and repository state. Include a specific reviewer question; do not use it as the final validation review."), r.handoff)
-	mcp.AddTool(server, readTool("review", "Review completion evidence", "Use this near the end of substantial work to summarize repository changes, todos, validation evidence, and warnings. Do not call before relevant validation commands have finished."), r.review)
 	mcp.AddTool(server, destructiveLocalTool("todo", "Track execution tasks", "Use this to view or update persisted multi-step work for the current repository. Prefer op=set for an explicit full state; inspect applied and error.hint before assuming a mutation succeeded."), r.todo)
 	mcp.AddTool(server, destructiveLocalTool("lsp", "Inspect language tooling", "Use this for detected tooling, capabilities, and compiler-backed diagnostics. Do not request semantic actions unless capabilities reports them as available; rename and apply operations may modify files."), r.lsp)
 	mcp.AddTool(server, destructiveLocalTool("bash", "Run a foreground command", "Use this for normal Git, formatter, test, build, and diagnostic commands in cwd. Prefer argv; if the result is promoted to background, continue with job action=poll instead of starting the command again."), r.bash)
 	mcp.AddTool(server, destructiveLocalTool("job", "Manage retained processes", "Use this only for retained background work: start a known long-lived process, poll using next_cursor, write stdin, cancel, list, or forget. Do not use action=start for ordinary commands that bash can complete inline."), r.job)
 }
 
-func (r *Registry) workspaceInfo(ctx context.Context, input WorkspaceInput) (WorkspaceOutput, error) {
+func (r *Registry) workspaceInfo(ctx context.Context, input CWDInput) (WorkspaceOutput, error) {
 	ws, err := r.workspace(input.CWD)
 	if err != nil {
 		return WorkspaceOutput{}, err
 	}
-	action := strings.ToLower(strings.TrimSpace(input.Action))
-	if action == "" {
-		action = "info"
-	}
 	value := WorkspaceOutput{
-		WorkspaceRoot: r.root(),
-		CWD:           ws.Root,
+		WorkspaceRoot:   r.root(),
+		CWD:             ws.Root,
+		CommandPolicy:   r.Processes.Policy(),
+		StateDB:         r.stateDB(),
+		DeleteEnabled:   ws.AllowDelete,
+		EditingWorkflow: "read(mode=hashline) -> edit(snapshot + line hashes); use write for new files or full rewrites",
+		CommandWorkflow: "bash for normal commands; job start only for servers, watchers, interactive programs, or known long jobs",
+	}
+	if r.Processes.Policy() == "allowlist" {
+		value.AllowedCommands = r.Processes.AllowedCommands()
 	}
 	if scope, err := r.workflowScope(ctx, input.CWD); err == nil {
 		if workflow, err := r.loadWorkflowState(ctx, scope.ID); err == nil {
@@ -453,46 +403,16 @@ func (r *Registry) workspaceInfo(ctx context.Context, input WorkspaceInput) (Wor
 			value.ActivePlanID = workflow.planID
 		}
 	}
-	switch action {
-	case "info":
-		value.CommandPolicy = r.Processes.Policy()
-		value.StateDB = r.stateDB()
-		value.DeleteEnabled = ws.AllowDelete
-		value.EditingWorkflow = "read(mode=hashline) -> edit(snapshot + line hashes); use write for new files or full rewrites"
-		value.CommandWorkflow = "bash for normal commands; job start only for servers, watchers, interactive programs, or known long jobs"
-		if r.Processes.Policy() == "allowlist" {
-			value.AllowedCommands = r.Processes.AllowedCommands()
-		}
-	case "bootstrap":
-		value.Instructions, value.Warnings, err = r.instructionFiles(ctx, ws.Root)
-		if err != nil {
-			return WorkspaceOutput{}, err
-		}
-		var skillWarnings []string
-		value.Skills, skillWarnings, err = r.discoverSkills(ctx, ws.Root)
-		value.Warnings = append(value.Warnings, skillWarnings...)
-		if err != nil {
-			return WorkspaceOutput{}, err
-		}
-	case "instructions":
-		value.Instructions, value.Warnings, err = r.instructionFiles(ctx, ws.Root)
-		if err != nil {
-			return WorkspaceOutput{}, err
-		}
-	case "skills":
-		value.Skills, value.Warnings, err = r.discoverSkills(ctx, ws.Root)
-		if err != nil {
-			return WorkspaceOutput{}, err
-		}
-	case "skill":
-		value.Skill, value.Warnings, err = r.loadSkill(ctx, ws.Root, input.Name)
-		if err != nil {
-			return WorkspaceOutput{}, err
-		}
-	default:
-		return WorkspaceOutput{}, errors.New("workspace action must be info, bootstrap, instructions, skills, or skill")
-	}
 	return value, nil
+}
+
+func (r *Registry) instructions(ctx context.Context, input CWDInput) (InstructionsOutput, error) {
+	ws, err := r.workspace(input.CWD)
+	if err != nil {
+		return InstructionsOutput{}, err
+	}
+	files, warnings, err := r.instructionFiles(ctx, ws.Root)
+	return InstructionsOutput{CWD: ws.Root, Instructions: files, Warnings: warnings}, err
 }
 
 func (r *Registry) stateDB() string {
@@ -822,106 +742,6 @@ func (r *Registry) plan(ctx context.Context, input PlanInput) (PlanOutput, error
 		out.BuiltAt = state.builtAt.Format(time.RFC3339)
 	}
 	return out, nil
-}
-
-func (r *Registry) handoff(ctx context.Context, input HandoffInput) (HandoffOutput, error) {
-	ws, err := r.workspace(input.CWD)
-	if err != nil {
-		return HandoffOutput{}, err
-	}
-	if strings.TrimSpace(input.Task) == "" {
-		return HandoffOutput{}, errors.New("task is required")
-	}
-	warnings := []string{}
-	included := []string{"workspace", "git_status"}
-	omitted := []string{}
-	gitStatus, gitWarnings := runGit(ctx, ws.Root, "status", "--short")
-	warnings = append(warnings, gitWarnings...)
-	var diffStat string
-	if input.IncludeDiff {
-		diffStat, gitWarnings = runGit(ctx, ws.Root, "diff", "--stat")
-		warnings = append(warnings, gitWarnings...)
-		included = append(included, "diff_stat")
-	} else {
-		omitted = append(omitted, "diff_stat")
-	}
-	includeTodo := input.IncludeTodo || !input.IncludeDiagnostics && !input.IncludeDiff
-	todoSummary := ""
-	if includeTodo {
-		var todoErr error
-		todoSummary, todoErr = r.currentTodoSummary(ctx, input.CWD)
-		if todoErr != nil {
-			warnings = append(warnings, "todo unavailable: "+todoErr.Error())
-		}
-		included = append(included, "todo")
-	} else {
-		omitted = append(omitted, "todo")
-	}
-	diagnostics := ""
-	if input.IncludeDiagnostics {
-		result, err := lsp.Run(lsp.Request{Action: "diagnostics", CWD: ws.Root, Timeout: 10000})
-		if err != nil {
-			warnings = append(warnings, "diagnostics unavailable: "+err.Error())
-		} else {
-			data, _ := json.MarshalIndent(result, "", "  ")
-			diagnostics = string(data)
-			included = append(included, "diagnostics")
-		}
-	} else {
-		omitted = append(omitted, "diagnostics")
-	}
-	var b strings.Builder
-	b.WriteString("# Handoff Packet\n\n")
-	writeSection(&b, "Task", []string{strings.TrimSpace(input.Task)})
-	writeSection(&b, "Repo Context", []string{"Workspace root: " + r.root(), "Resolved cwd: " + ws.Root})
-	writeSection(&b, "Current State", []string{"Git status:\n" + emptyAs(gitStatus, "clean or unavailable"), "Todo:\n" + emptyAs(todoSummary, "not included or empty")})
-	if diffStat != "" {
-		writeSection(&b, "Diff Stat", []string{diffStat})
-	}
-	if diagnostics != "" {
-		writeSection(&b, "Diagnostics", []string{diagnostics})
-	}
-	writeSection(&b, "Reviewer Ask", []string{emptyAs(strings.TrimSpace(input.Question), "Find risks, missing evidence, and validation gaps.")})
-	packet, truncated := limitMarkdown(b.String(), maxOrDefault(input.MaxChars, 12000))
-	if truncated {
-		warnings = append(warnings, "handoff packet truncated to max_chars")
-	}
-	return HandoffOutput{CWD: ws.Root, Packet: packet, Chars: len(packet), Included: included, Omitted: omitted, Warnings: warnings}, nil
-}
-
-func (r *Registry) review(ctx context.Context, input ReviewInput) (ReviewOutput, error) {
-	ws, err := r.workspace(input.CWD)
-	if err != nil {
-		return ReviewOutput{}, err
-	}
-	warnings := []string{}
-	gitStatus, gitWarnings := runGit(ctx, ws.Root, "status", "--short")
-	warnings = append(warnings, gitWarnings...)
-	diffStat, gitWarnings := runGit(ctx, ws.Root, "diff", "--stat")
-	warnings = append(warnings, gitWarnings...)
-	jobs := r.Processes.List()
-	if len(jobs) > 0 {
-		warnings = append(warnings, fmt.Sprintf("%d retained job(s) still tracked", len(jobs)))
-	}
-	if len(input.Validation) == 0 {
-		warnings = append(warnings, "no validation evidence supplied")
-	}
-	var b strings.Builder
-	b.WriteString("# Final Review\n\n")
-	writeSection(&b, "Git Status", []string{emptyAs(gitStatus, "clean")})
-	writeSection(&b, "Diff Stat", []string{emptyAs(diffStat, "no unstaged diff stat")})
-	todoSummary, todoErr := r.currentTodoSummary(ctx, input.CWD)
-	if todoErr != nil {
-		warnings = append(warnings, "todo unavailable: "+todoErr.Error())
-	}
-	writeSection(&b, "Todo", []string{emptyAs(todoSummary, "empty")})
-	writeSection(&b, "Validation", defaultList(input.Validation, "No validation evidence supplied."))
-	writeSection(&b, "Warnings", defaultList(warnings, "None."))
-	markdown, truncated := limitMarkdown(b.String(), maxOrDefault(input.MaxChars, 10000))
-	if truncated {
-		warnings = append(warnings, "review truncated to max_chars")
-	}
-	return ReviewOutput{CWD: ws.Root, Markdown: markdown, Chars: len(markdown), Warnings: warnings, GitStatus: gitStatus, DiffStat: diffStat}, nil
 }
 
 func (r *Registry) todo(ctx context.Context, input TodoInput) (TodoOutput, error) {
@@ -1452,64 +1272,6 @@ func (r *Registry) instructionFiles(ctx context.Context, cwd string) ([]Instruct
 	return instructions, warnings, nil
 }
 
-func (r *Registry) discoverSkills(ctx context.Context, cwd string) ([]SkillSummary, []string, error) {
-	root := r.root()
-	repoRoot := r.scopeRoot(ctx, cwd)
-	skills := map[string]SkillSummary{}
-	var warnings []string
-	for _, source := range []struct {
-		name string
-		dir  string
-	}{
-		{name: "global", dir: globalSkillsDir()},
-		{name: "repo", dir: filepath.Join(repoRoot, ".agents", "skills")},
-	} {
-		if source.dir == "" {
-			continue
-		}
-		if source.name == "repo" && !isWithin(root, source.dir) {
-			continue
-		}
-		found, sourceWarnings := scanSkillDir(root, source.name, source.dir)
-		warnings = append(warnings, sourceWarnings...)
-		for _, skill := range found {
-			if previous, ok := skills[skill.Name]; ok && source.name == "repo" {
-				skill.Overrides = previous.Source
-			}
-			skills[skill.Name] = skill
-		}
-	}
-	out := make([]SkillSummary, 0, len(skills))
-	for _, skill := range skills {
-		out = append(out, skill)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	return out, warnings, nil
-}
-
-func (r *Registry) loadSkill(ctx context.Context, cwd, name string) (*SkillDetail, []string, error) {
-	name = strings.TrimSpace(name)
-	if !safeSkillName(name) {
-		return nil, nil, errors.New("skill name must contain only letters, numbers, underscores, dashes, or dots")
-	}
-	skills, warnings, err := r.discoverSkills(ctx, cwd)
-	if err != nil {
-		return nil, warnings, err
-	}
-	for _, skill := range skills {
-		if skill.Name != name {
-			continue
-		}
-		data, err := os.ReadFile(filepath.FromSlash(skill.Path))
-		if err != nil {
-			return nil, warnings, err
-		}
-		detail := &SkillDetail{SkillSummary: skill, Content: string(data), Bytes: len(data)}
-		return detail, warnings, nil
-	}
-	return nil, warnings, fmt.Errorf("skill %q not found", name)
-}
-
 func (r *Registry) scopeRoot(ctx context.Context, cwd string) string {
 	root := r.root()
 	if repoRoot, ok := gitRepoRoot(ctx, cwd); ok {
@@ -1566,119 +1328,6 @@ func instructionScope(workspaceRoot, repoRoot, dir string) string {
 	default:
 		return "directory"
 	}
-}
-
-func globalSkillsDir() string {
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return ""
-	}
-	return filepath.Join(home, ".agents", "skills")
-}
-
-func scanSkillDir(workspaceRoot, source, dir string) ([]SkillSummary, []string) {
-	entries, err := os.ReadDir(dir)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, []string{fmt.Sprintf("scan skills %s: %v", filepath.ToSlash(dir), err)}
-	}
-	var skills []SkillSummary
-	var warnings []string
-	for _, entry := range entries {
-		if !entry.IsDir() || !safeSkillName(entry.Name()) {
-			continue
-		}
-		path := filepath.Join(dir, entry.Name(), "SKILL.md")
-		info, err := os.Stat(path)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil || info.IsDir() {
-			if err != nil {
-				warnings = append(warnings, fmt.Sprintf("stat skill %s: %v", filepath.ToSlash(path), err))
-			}
-			continue
-		}
-		resolved, err := filepath.EvalSymlinks(path)
-		if err != nil {
-			warnings = append(warnings, fmt.Sprintf("resolve skill %s: %v", filepath.ToSlash(path), err))
-			continue
-		}
-		if source == "repo" && !isWithin(workspaceRoot, resolved) {
-			warnings = append(warnings, fmt.Sprintf("skipped skill %s: resolves outside workspace root", filepath.ToSlash(path)))
-			continue
-		}
-		data, err := os.ReadFile(resolved)
-		if err != nil {
-			warnings = append(warnings, fmt.Sprintf("read skill %s: %v", filepath.ToSlash(path), err))
-			continue
-		}
-		name, description, triggers := skillMetadata(entry.Name(), string(data))
-		skills = append(skills, SkillSummary{Name: name, Description: description, Triggers: triggers, Source: source, Path: filepath.ToSlash(resolved)})
-	}
-	return skills, warnings
-}
-
-func skillMetadata(fallbackName, content string) (string, string, []string) {
-	name := fallbackName
-	var description string
-	var triggers []string
-	lines := strings.Split(content, "\n")
-	if len(lines) > 0 && strings.TrimSpace(lines[0]) == "---" {
-		for i := 1; i < len(lines); i++ {
-			line := strings.TrimSpace(lines[i])
-			if line == "---" {
-				break
-			}
-			key, value, ok := strings.Cut(line, ":")
-			if ok {
-				switch strings.ToLower(strings.TrimSpace(key)) {
-				case "name":
-					if v := strings.Trim(strings.TrimSpace(value), `"'`); v != "" && safeSkillName(v) {
-						name = v
-					}
-				case "description":
-					description = strings.Trim(strings.TrimSpace(value), `"'`)
-				case "triggers":
-					if strings.TrimSpace(value) != "" {
-						triggers = append(triggers, strings.Trim(strings.TrimSpace(value), `"'`))
-					}
-				}
-				continue
-			}
-			if strings.HasPrefix(line, "-") {
-				trigger := strings.Trim(strings.TrimSpace(strings.TrimPrefix(line, "-")), `"'`)
-				if trigger != "" {
-					triggers = append(triggers, trigger)
-				}
-			}
-		}
-	}
-	if description == "" {
-		for _, line := range lines {
-			line = strings.TrimSpace(line)
-			if strings.HasPrefix(line, "#") {
-				description = strings.TrimSpace(strings.TrimLeft(line, "#"))
-				break
-			}
-		}
-	}
-	return name, description, triggers
-}
-
-func safeSkillName(name string) bool {
-	if name == "" || name == "." || name == ".." {
-		return false
-	}
-	for _, r := range name {
-		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-' || r == '.' {
-			continue
-		}
-		return false
-	}
-	return true
 }
 
 func mustRel(root, path string) string {
@@ -2149,20 +1798,6 @@ func safeIdent(value string) bool {
 
 func quoteIdent(value string) string { return `"` + strings.ReplaceAll(value, `"`, `""`) + `"` }
 
-func (r *Registry) currentTodoSummary(ctx context.Context, cwd string) (string, error) {
-	scope, err := r.todoScope(ctx, cwd)
-	if err != nil {
-		return "", err
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	state, err := r.loadTodoStateLocked(ctx, scope.ID)
-	if err != nil {
-		return "", err
-	}
-	return formatTodos(cloneTodos(state.todos)), nil
-}
-
 func writeSection(b *strings.Builder, title string, items []string) {
 	b.WriteString("## ")
 	b.WriteString(title)
@@ -2218,34 +1853,6 @@ func limitMarkdown(value string, maxChars int) (string, bool) {
 		return value[:maxChars], true
 	}
 	return value[:maxChars-len(suffix)] + suffix, true
-}
-
-func emptyAs(value, fallback string) string {
-	if strings.TrimSpace(value) == "" {
-		return fallback
-	}
-	return value
-}
-
-func runGit(ctx context.Context, cwd string, args ...string) (string, []string) {
-	bin, err := exec.LookPath("git")
-	if err != nil {
-		return "", []string{"git executable not found"}
-	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	probe := exec.CommandContext(ctx, bin, "rev-parse", "--is-inside-work-tree")
-	probe.Dir = cwd
-	if out, err := probe.CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "true" {
-		return "", []string{"not a git repository"}
-	}
-	cmd := exec.CommandContext(ctx, bin, args...)
-	cmd.Dir = cwd
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return string(out), []string{fmt.Sprintf("git %s failed: %v", strings.Join(args, " "), err)}
-	}
-	return string(out), nil
 }
 
 func runAstGrep(cwd string, args ...string) (string, error) {

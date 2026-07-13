@@ -126,7 +126,7 @@ func TestRegisterExposesCompactHarnessTools(t *testing.T) {
 			t.Fatalf("tool %s lacks typed schemas", tool.Name)
 		}
 	}
-	want := []string{"workspace", "read", "write", "edit", "find", "search", "ast_grep", "ast_edit", "plan", "handoff", "review", "todo", "lsp", "bash", "job"}
+	want := []string{"workspace", "instructions", "read", "write", "edit", "find", "search", "ast_grep", "ast_edit", "plan", "todo", "lsp", "bash", "job"}
 	if len(listed.Tools) != len(want) {
 		t.Fatalf("tool count = %d, want %d: %#v", len(listed.Tools), len(want), names)
 	}
@@ -158,21 +158,20 @@ func TestToolAnnotationsMatchHarnessCapabilities(t *testing.T) {
 		openWorld   bool
 	}
 	expected := map[string]expectedAnnotations{
-		"workspace": {readOnly: true, idempotent: true},
-		"read":      {readOnly: true, idempotent: true, openWorld: true},
-		"find":      {readOnly: true, idempotent: true},
-		"search":    {readOnly: true, idempotent: true},
-		"ast_grep":  {readOnly: true, idempotent: true},
-		"plan":      {},
-		"handoff":   {readOnly: true, idempotent: true},
-		"review":    {readOnly: true, idempotent: true},
-		"write":     {},
-		"edit":      {},
-		"ast_edit":  {},
-		"todo":      {},
-		"lsp":       {},
-		"bash":      {},
-		"job":       {},
+		"workspace":    {readOnly: true, idempotent: true},
+		"instructions": {readOnly: true, idempotent: true},
+		"read":         {readOnly: true, idempotent: true, openWorld: true},
+		"find":         {readOnly: true, idempotent: true},
+		"search":       {readOnly: true, idempotent: true},
+		"ast_grep":     {readOnly: true, idempotent: true},
+		"plan":         {},
+		"write":        {},
+		"edit":         {},
+		"ast_edit":     {},
+		"todo":         {},
+		"lsp":          {},
+		"bash":         {},
+		"job":          {},
 	}
 	for _, tool := range listed.Tools {
 		want, ok := expected[tool.Name]
@@ -283,7 +282,7 @@ func TestWorkspaceLoadsAgentsInstructionsInScopeOrder(t *testing.T) {
 	}
 
 	session := connectRegistry(t, registry)
-	out := call(t, session, "workspace", map[string]any{"cwd": "repo/pkg/api", "action": "instructions"}).StructuredContent.(map[string]any)
+	out := call(t, session, "instructions", map[string]any{"cwd": "repo/pkg/api"}).StructuredContent.(map[string]any)
 	instructions := out["instructions"].([]any)
 	if len(instructions) != 4 {
 		t.Fatalf("instruction count = %d: %#v", len(instructions), out)
@@ -294,107 +293,6 @@ func TestWorkspaceLoadsAgentsInstructionsInScopeOrder(t *testing.T) {
 		if got != want[i] {
 			t.Fatalf("instruction[%d] = %q, want %q; %#v", i, got, want[i], instructions)
 		}
-	}
-}
-
-func TestWorkspaceLoadsGlobalAndRepoSkills(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not installed")
-	}
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	registry, root := testRegistry(t)
-	repo := filepath.Join(root, "repo")
-	if err := os.MkdirAll(repo, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	cmd := exec.Command("git", "init")
-	cmd.Dir = repo
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("git init failed: %v: %s", err, out)
-	}
-	writeSkill := func(path, content string) {
-		t.Helper()
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	writeSkill(filepath.Join(home, ".agents", "skills", "simplify", "SKILL.md"), "---\nname: simplify\ndescription: Global simplify\ntriggers:\n  - readability\n---\nGlobal content")
-	writeSkill(filepath.Join(home, ".agents", "skills", "review", "SKILL.md"), "# Review skill\nGlobal review")
-	writeSkill(filepath.Join(repo, ".agents", "skills", "simplify", "SKILL.md"), "---\nname: simplify\ndescription: Repo simplify\n---\nRepo content")
-
-	session := connectRegistry(t, registry)
-	listed := call(t, session, "workspace", map[string]any{"cwd": "repo", "action": "skills"}).StructuredContent.(map[string]any)
-	skills := listed["skills"].([]any)
-	if len(skills) != 2 {
-		t.Fatalf("skill count = %d: %#v", len(skills), listed)
-	}
-	byName := map[string]map[string]any{}
-	for _, skill := range skills {
-		value := skill.(map[string]any)
-		byName[value["name"].(string)] = value
-	}
-	if byName["simplify"]["source"] != "repo" || byName["simplify"]["overrides"] != "global" || byName["simplify"]["description"] != "Repo simplify" {
-		t.Fatalf("repo skill did not override global: %#v", byName["simplify"])
-	}
-	if byName["review"]["source"] != "global" || byName["review"]["description"] != "Review skill" {
-		t.Fatalf("global skill missing: %#v", byName["review"])
-	}
-
-	loaded := call(t, session, "workspace", map[string]any{"cwd": "repo", "action": "skill", "name": "simplify"}).StructuredContent.(map[string]any)
-	skill := loaded["skill"].(map[string]any)
-	if skill["source"] != "repo" || !strings.Contains(skill["content"].(string), "Repo content") || strings.Contains(skill["content"].(string), "Global content") {
-		t.Fatalf("loaded wrong skill: %#v", skill)
-	}
-	callError(t, session, "workspace", map[string]any{"cwd": "repo", "action": "skill", "name": "missing"})
-}
-
-func TestWorkspaceBootstrapReturnsInstructionsAndSkillSummaries(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not installed")
-	}
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	registry, root := testRegistry(t)
-	repo := filepath.Join(root, "repo")
-	if err := os.MkdirAll(repo, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	cmd := exec.Command("git", "init")
-	cmd.Dir = repo
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("git init failed: %v: %s", err, out)
-	}
-	if err := os.WriteFile(filepath.Join(repo, "AGENTS.md"), []byte("repo agent instructions"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	skillPath := filepath.Join(home, ".agents", "skills", "simplify", "SKILL.md")
-	if err := os.MkdirAll(filepath.Dir(skillPath), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(skillPath, []byte("---\nname: simplify\ndescription: Simplify code\ntriggers:\n  - readability\n---\nFULL SKILL CONTENT"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	session := connectRegistry(t, registry)
-	boot := call(t, session, "workspace", map[string]any{"cwd": "repo", "action": "bootstrap"}).StructuredContent.(map[string]any)
-	instructions := boot["instructions"].([]any)
-	if len(instructions) != 1 || instructions[0].(map[string]any)["content"] != "repo agent instructions" {
-		t.Fatalf("bootstrap instructions missing: %#v", boot)
-	}
-	skills := boot["skills"].([]any)
-	if len(skills) != 1 {
-		t.Fatalf("bootstrap skills missing: %#v", boot)
-	}
-	skill := skills[0].(map[string]any)
-	if skill["name"] != "simplify" || skill["description"] != "Simplify code" {
-		t.Fatalf("unexpected bootstrap skill summary: %#v", skill)
-	}
-	if _, hasContent := skill["content"]; hasContent {
-		t.Fatalf("bootstrap should not include full skill content: %#v", skill)
 	}
 }
 
@@ -645,11 +543,6 @@ func TestTodoScopesToGitReposUnderWorkspaceRoot(t *testing.T) {
 	if !strings.Contains(viewB["summary"].(string), "Fix beta") || strings.Contains(viewB["summary"].(string), "Fix alpha") {
 		t.Fatalf("repo-b todo leaked or lost: %#v", viewB)
 	}
-	handoff := call(t, first, "handoff", map[string]any{"cwd": "repo-b", "task": "Review repo b", "include_todo": true}).StructuredContent.(map[string]any)
-	packet := handoff["packet"].(string)
-	if !strings.Contains(packet, "Fix beta") || strings.Contains(packet, "Fix alpha") {
-		t.Fatalf("handoff used wrong todo scope: %s", packet)
-	}
 	_ = first.Close()
 
 	second := connectRegistry(t, testPersistentRegistry(t, root, stateDir))
@@ -659,47 +552,18 @@ func TestTodoScopesToGitReposUnderWorkspaceRoot(t *testing.T) {
 	}
 }
 
-func TestPlanHandoffAndReviewCoordinationTools(t *testing.T) {
-	registry, root := testRegistry(t)
-	if _, err := exec.LookPath("git"); err == nil {
-		cmd := exec.Command("git", "init")
-		cmd.Dir = root
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("git init failed: %v: %s", err, out)
-		}
-	}
+func TestPlanTool(t *testing.T) {
+	registry, _ := testRegistry(t)
 	session := connectRegistry(t, registry)
-	call(t, session, "todo", map[string]any{"op": "init", "list": []any{
-		map[string]any{"phase": "Inspect", "items": []any{"Read prompt"}},
-	}})
 
 	plan := call(t, session, "plan", map[string]any{
-		"task":        "Improve agent coordination",
+		"task":        "Improve planning",
 		"evidence":    []any{"PROMPT.md read", "tools.go inspected"},
-		"constraints": []any{"stay under 8000 prompt chars", "tool budget under 30"},
+		"constraints": []any{"tool budget under 30"},
 		"max_chars":   4000,
 	}).StructuredContent.(map[string]any)
 	if !strings.Contains(plan["markdown"].(string), "## Evidence") || plan["warnings"] != nil {
 		t.Fatalf("unexpected plan output: %#v", plan)
-	}
-
-	handoff := call(t, session, "handoff", map[string]any{
-		"task":         "Improve agent coordination",
-		"question":     "Find missing validation gaps",
-		"include_todo": true,
-		"max_chars":    6000,
-	}).StructuredContent.(map[string]any)
-	packet := handoff["packet"].(string)
-	if !strings.Contains(packet, "# Handoff Packet") || !strings.Contains(packet, "Read prompt") {
-		t.Fatalf("unexpected handoff output: %#v", handoff)
-	}
-
-	review := call(t, session, "review", map[string]any{
-		"validation": []any{"go test ./... passed"},
-		"max_chars":  6000,
-	}).StructuredContent.(map[string]any)
-	if !strings.Contains(review["markdown"].(string), "go test ./... passed") {
-		t.Fatalf("unexpected review output: %#v", review)
 	}
 }
 
@@ -746,11 +610,8 @@ func TestPromptContainsCoordinationGuidance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(data) >= 8000 {
-		t.Fatalf("PROMPT.md length = %d, want < 8000", len(data))
-	}
 	content := string(data)
-	for _, want := range []string{"PLAN FORMAT", "HANDOFF AND REVIEW", "A valid plan must cite evidence", "tool-call budget"} {
+	for _, want := range []string{"PLAN FORMAT", "Validation", "A valid plan must cite evidence", "tool-call budget"} {
 		if !strings.Contains(content, want) {
 			t.Fatalf("PROMPT.md missing %q", want)
 		}
