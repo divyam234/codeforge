@@ -28,6 +28,9 @@ type Config struct {
 	ForegroundYield       time.Duration
 	HTTPAddress           string
 	APIKey                string
+	PublicURL             string
+	OAuthRedirectURI      string
+	OAuthClientID         string
 }
 
 func Load() (Config, error) {
@@ -75,6 +78,16 @@ func Load() (Config, error) {
 		}
 	}
 
+	publicURL := strings.TrimRight(strings.TrimSpace(os.Getenv("CODEFORGE_PUBLIC_URL")), "/")
+	oauthRedirectURI := strings.TrimSpace(os.Getenv("CODEFORGE_OAUTH_REDIRECT_URI"))
+	apiKey := strings.TrimSpace(os.Getenv("CODEFORGE_API_KEY"))
+	if (publicURL == "") != (oauthRedirectURI == "") {
+		return Config{}, errors.New("CODEFORGE_PUBLIC_URL and CODEFORGE_OAUTH_REDIRECT_URI must be configured together")
+	}
+	if publicURL != "" && apiKey == "" {
+		return Config{}, errors.New("CODEFORGE_API_KEY is required as the OAuth login password")
+	}
+
 	return Config{
 		WorkspaceRoot:         root,
 		StateDir:              stateDir,
@@ -90,8 +103,15 @@ func Load() (Config, error) {
 		DefaultProcessTimeout: time.Duration(envInt("CODEFORGE_PROCESS_TIMEOUT_SECONDS", 600)) * time.Second,
 		ForegroundYield:       time.Duration(yieldMS) * time.Millisecond,
 		HTTPAddress:           env("CODEFORGE_HTTP_ADDRESS", ":8080"),
-		APIKey:                strings.TrimSpace(os.Getenv("CODEFORGE_API_KEY")),
+		APIKey:                apiKey,
+		PublicURL:             publicURL,
+		OAuthRedirectURI:      oauthRedirectURI,
+		OAuthClientID:         env("CODEFORGE_OAUTH_CLIENT_ID", "codeforge-chatgpt"),
 	}, nil
+}
+
+func (c Config) OAuthEnabled() bool {
+	return c.PublicURL != "" && c.OAuthRedirectURI != ""
 }
 
 func defaultShell() string {

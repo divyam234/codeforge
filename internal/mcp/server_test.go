@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -109,50 +110,23 @@ func TestTypedToolErrorIsVisibleToModel(t *testing.T) {
 	if !result.IsError || len(result.Content) != 1 {
 		t.Fatalf("unexpected error result: %#v", result)
 	}
+	text, ok := result.Content[0].(*sdkmcp.TextContent)
+	if !ok || !strings.Contains(text.Text, "Next action:") {
+		t.Fatalf("tool error lacks recovery guidance: %#v", result.Content)
+	}
 }
 
-func TestToolCallsEmitStructuredLogs(t *testing.T) {
+func TestSDKLifecycleInfoLogsAreSuppressed(t *testing.T) {
 	var logs bytes.Buffer
 	server := NewServer("test", "1", "instructions", slog.New(slog.NewJSONHandler(&logs, nil)))
-	AddTool(server, ToolSpec{Name: "hello", Title: "Hello", Description: "hello"}, func(_ context.Context, in helloInput) (helloOutput, error) {
-		return helloOutput{Message: "hello " + in.Name}, nil
-	})
-	AddTool(server, ToolSpec{Name: "fail", Description: "fail"}, func(context.Context, emptyInput) (emptyOutput, error) {
-		return emptyOutput{}, errors.New("tool failed")
-	})
 
 	session := connectTestClient(t, server)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	if _, err := session.CallTool(ctx, &sdkmcp.CallToolParams{Name: "hello", Arguments: map[string]any{"name": "secret-name"}}); err != nil {
+	if err := session.Close(); err != nil {
 		t.Fatal(err)
 	}
-	req := httptest.NewRequest(http.MethodPost, "http://codeforge.local/tools/fail", strings.NewReader(`{}`))
-	rec := httptest.NewRecorder()
-	server.handleToolCall(rec, req)
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
-	}
 
-	text := logs.String()
-	for _, want := range []string{
-		`"msg":"tool call start"`,
-		`"msg":"tool call end"`,
-		`"tool":"hello"`,
-		`"tool":"fail"`,
-		`"transport":"mcp"`,
-		`"transport":"rest"`,
-		`"status":"ok"`,
-		`"status":"error"`,
-		`"duration_ms"`,
-		`"input_keys":["name"]`,
-	} {
-		if !strings.Contains(text, want) {
-			t.Fatalf("logs missing %s: %s", want, text)
-		}
-	}
-	if strings.Contains(text, "secret-name") {
-		t.Fatalf("logs included raw argument value: %s", text)
+	if strings.Contains(logs.String(), "server connecting") || strings.Contains(logs.String(), "session initialized") {
+		t.Fatalf("SDK lifecycle logs were not suppressed: %s", logs.String())
 	}
 }
 
@@ -295,6 +269,19 @@ func TestHTTPHandlerAllowsRequestsWhenAPIKeyIsUnset(t *testing.T) {
 	server.HTTPHandler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHTTPHandlerAllowsPublicHostThroughLocalReverseProxy(t *testing.T) {
+	server := testServer()
+	req := httptest.NewRequest(http.MethodPost, "https://mcp.example.com/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"proxy-test","version":"1"}}}`))
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("Content-Type", "application/json")
+	req = req.WithContext(context.WithValue(req.Context(), http.LocalAddrContextKey, &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 8080}))
+	rec := httptest.NewRecorder()
+	server.HTTPHandler().ServeHTTP(rec, req)
+	if rec.Code == http.StatusForbidden {
+		t.Fatalf("reverse-proxy request rejected: %s", rec.Body.String())
 	}
 }
 

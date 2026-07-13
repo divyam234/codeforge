@@ -11,6 +11,7 @@ import (
 
 	"github.com/divyam234/codeforge/internal/config"
 	"github.com/divyam234/codeforge/internal/mcp"
+	codeforgeoauth "github.com/divyam234/codeforge/internal/oauth"
 	proc "github.com/divyam234/codeforge/internal/process"
 	"github.com/divyam234/codeforge/internal/storage"
 	"github.com/divyam234/codeforge/internal/tools"
@@ -62,10 +63,12 @@ func run() int {
 	server := mcp.NewServer(
 		"CodeForge",
 		version,
-		"Act as the coding agent. For substantial work or cwd/repo changes, start with workspace action=bootstrap to load AGENTS.md and skill summaries. Use plan op=start for risky work, approve/build before mutations, read/find/search to inspect, edit with hashline anchors, write for new files or full rewrites, bash for commands, and job only for retained background work. Prefer explicit cwd outside the default workspace root. Finish after validation and review.",
+		"Use CodeForge for workspace-scoped software engineering. For substantial work or cwd changes, first call workspace action=bootstrap once. Use find for unknown paths, search for text, ast_grep for syntax, and read for an exact path. Before changing an existing file, call read mode=hashline, then edit with that snapshot and its line hashes; use write only for new files or intentional full replacement. Use bash for normal commands and job only to poll or control retained background work. For risky work use plan start, approve, then build. Validate changes and call review before finishing substantial work.",
 		logger,
 	)
-	server.SetAPIKey(cfg.APIKey)
+	if !cfg.OAuthEnabled() {
+		server.SetAPIKey(cfg.APIKey)
+	}
 	(&tools.Registry{
 		Root: cfg.WorkspaceRoot, MaxFileBytes: cfg.MaxFileBytes, MaxSearchResults: cfg.MaxSearchResults,
 		MaxTreeEntries: cfg.MaxTreeEntries, AllowDelete: cfg.AllowDelete, Store: store, Processes: processes, ForegroundYield: cfg.ForegroundYield,
@@ -74,9 +77,26 @@ func run() int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	logger.Info("CodeForge starting", "transport", "http", "http_address", cfg.HTTPAddress, "http_auth", cfg.APIKey != "", "workspace_root", cfg.WorkspaceRoot, "state_dir", cfg.StateDir, "version", version)
+	handler := server.HTTPHandler()
+	authMode := "none"
+	if cfg.OAuthEnabled() {
+		oauthServer, err := codeforgeoauth.New(codeforgeoauth.Config{
+			PublicURL: cfg.PublicURL, RedirectURI: cfg.OAuthRedirectURI, ClientID: cfg.OAuthClientID,
+			Password: cfg.APIKey, StateDir: cfg.StateDir, Logger: logger,
+		})
+		if err != nil {
+			logger.Error("OAuth configuration error", "error", err)
+			return 2
+		}
+		handler = oauthServer.Handler(handler)
+		authMode = "oauth"
+	} else if cfg.APIKey != "" {
+		authMode = "api_key"
+	}
 
-	if err := server.RunHTTP(ctx, cfg.HTTPAddress); err != nil && !errors.Is(err, context.Canceled) && ctx.Err() == nil {
+	logger.Info("CodeForge starting", "transport", "http", "http_address", cfg.HTTPAddress, "http_auth", authMode, "workspace_root", cfg.WorkspaceRoot, "state_dir", cfg.StateDir, "version", version)
+
+	if err := server.RunHTTP(ctx, cfg.HTTPAddress, handler); err != nil && !errors.Is(err, context.Canceled) && ctx.Err() == nil {
 		logger.Error("MCP HTTP server failed", "error", err, "address", cfg.HTTPAddress)
 		return 1
 	}

@@ -416,21 +416,21 @@ type LSPInput struct {
 }
 
 func (r *Registry) Register(server *mcp.Server) {
-	mcp.AddTool(server, readTool("workspace", "Workspace information", "Inspect workspace info and bootstrap AGENTS.md instructions plus available .agents skills."), r.workspaceInfo)
-	mcp.AddTool(server, readTool("read", "Read path", "Read a UTF-8 text file with hashline anchors or list a directory tree from cwd; absolute paths are allowed for read-only inspection."), r.read)
-	mcp.AddTool(server, localWriteTool("write", "Write file", "Atomically create or replace a UTF-8 file relative to cwd."), r.write)
-	mcp.AddTool(server, localWriteTool("edit", "Hash-anchored edit", "Atomically apply stale-safe line edits against one read snapshot."), r.edit)
-	mcp.AddTool(server, readTool("find", "Find paths", "Find files below cwd or an absolute read-only path using glob patterns such as **/*.go."), r.find)
-	mcp.AddTool(server, readTool("search", "Search content", "Search text files below cwd or an absolute read-only path with literal or regular-expression matching and return line hashes."), r.search)
-	mcp.AddTool(server, readTool("ast_grep", "AST grep", "Search code structurally with ast-grep patterns using the ast-grep CLI."), r.astGrep)
-	mcp.AddTool(server, localWriteTool("ast_edit", "AST edit", "Preview or apply structural rewrites with ast-grep."), r.astEdit)
-	mcp.AddTool(server, localWriteTool("plan", "Plan/build workflow", "Draft plans, enter read-only plan mode, approve plans, and switch to build mode for execution."), r.plan)
-	mcp.AddTool(server, readTool("handoff", "Reviewer handoff", "Generate a compact ChatGPT Web or peer-review packet with task, repo state, todos, diagnostics, and reviewer ask."), r.handoff)
-	mcp.AddTool(server, readTool("review", "Final review", "Summarize git status, diff stat, todo state, validation evidence, and warnings before the final response."), r.review)
-	mcp.AddTool(server, localWriteTool("todo", "Session todo", "Mutate or view a session-scoped phase/task todo list."), r.todo)
-	mcp.AddTool(server, localWriteTool("lsp", "Language server", "Inspect language-server status/capabilities and run CLI-backed diagnostics. Semantic JSON-RPC actions return unavailable until a persistent LSP client is configured."), r.lsp)
-	mcp.AddTool(server, unrestrictedCommandTool("bash", "Run command", "Run a command in cwd. Short commands complete inline; long commands are promoted to a retained job."), r.bash)
-	mcp.AddTool(server, unrestrictedCommandTool("job", "Manage jobs", "Start, poll, list, write stdin, cancel, or forget retained background jobs."), r.job)
+	mcp.AddTool(server, readTool("workspace", "Inspect workspace", "Use this when you need the resolved cwd, workflow mode, repository instructions, or available skills. For substantial work call action=bootstrap once; do not use this to read ordinary source files."), r.workspaceInfo)
+	mcp.AddTool(server, openWorldReadTool("read", "Read path or URL", "Use this when you know the exact file, directory, archive, database, notebook, PDF, or HTTP URL to inspect. Use mode=hashline before edit; do not use this to search unknown paths or content."), r.read)
+	mcp.AddTool(server, destructiveLocalTool("write", "Create or replace content", "Use this to create a new file or intentionally replace a complete file, archive entry, or SQLite row. For a small existing-file change use read(mode=hashline) followed by edit instead; provide expected_snapshot when replacing content."), r.write)
+	mcp.AddTool(server, destructiveLocalTool("edit", "Apply anchored file edits", "Use this for precise changes to an existing text file after read(mode=hashline). Supply the exact snapshot and line hashes from that read; do not guess anchors or use this for new files."), r.edit)
+	mcp.AddTool(server, readTool("find", "Find paths by glob", "Use this when you know a filename or glob pattern but not the exact path, such as **/*.go. It searches names only; use search for text content and read when the exact path is known."), r.find)
+	mcp.AddTool(server, readTool("search", "Search text content", "Use this to locate literal text or regular-expression matches across files and receive paths, line numbers, and line hashes. Do not use it for filename-only lookup or structural syntax matching."), r.search)
+	mcp.AddTool(server, readTool("ast_grep", "Search code syntax", "Use this when the request depends on code structure rather than text, such as finding function calls regardless of formatting. Requires ast-grep; use search for plain text and find for paths."), r.astGrep)
+	mcp.AddTool(server, destructiveLocalTool("ast_edit", "Rewrite code syntax", "Use this to preview or apply repeated structural code rewrites with ast-grep. Preview with apply=false first; do not use for a small anchored edit or when ast-grep is unavailable."), r.astEdit)
+	mcp.AddTool(server, destructiveLocalTool("plan", "Control plan and build mode", "Use this for risky work that needs a persisted plan or an explicit read-only planning gate. Follow start, revise if needed, approve, then build; use status to inspect state and do not call for small direct work."), r.plan)
+	mcp.AddTool(server, readTool("handoff", "Create reviewer handoff", "Use this when another ChatGPT conversation, agent, or reviewer needs a bounded packet of task and repository state. Include a specific reviewer question; do not use it as the final validation review."), r.handoff)
+	mcp.AddTool(server, readTool("review", "Review completion evidence", "Use this near the end of substantial work to summarize repository changes, todos, validation evidence, and warnings. Do not call before relevant validation commands have finished."), r.review)
+	mcp.AddTool(server, destructiveLocalTool("todo", "Track execution tasks", "Use this to view or update persisted multi-step work for the current repository. Prefer op=set for an explicit full state; inspect applied and error.hint before assuming a mutation succeeded."), r.todo)
+	mcp.AddTool(server, destructiveLocalTool("lsp", "Inspect language tooling", "Use this for detected tooling, capabilities, and compiler-backed diagnostics. Do not request semantic actions unless capabilities reports them as available; rename and apply operations may modify files."), r.lsp)
+	mcp.AddTool(server, destructiveLocalTool("bash", "Run a foreground command", "Use this for normal Git, formatter, test, build, and diagnostic commands in cwd. Prefer argv; if the result is promoted to background, continue with job action=poll instead of starting the command again."), r.bash)
+	mcp.AddTool(server, destructiveLocalTool("job", "Manage retained processes", "Use this only for retained background work: start a known long-lived process, poll using next_cursor, write stdin, cancel, list, or forget. Do not use action=start for ordinary commands that bash can complete inline."), r.job)
 }
 
 func (r *Registry) workspaceInfo(ctx context.Context, input WorkspaceInput) (WorkspaceOutput, error) {
@@ -2558,11 +2558,15 @@ func readTool(name, title, description string) mcp.ToolSpec {
 	return mcp.ToolSpec{Name: name, Title: title, Description: description, ReadOnly: true, Idempotent: true, OpenWorld: false}
 }
 
-func localWriteTool(name, title, description string) mcp.ToolSpec {
+func openWorldReadTool(name, title, description string) mcp.ToolSpec {
+	return mcp.ToolSpec{Name: name, Title: title, Description: description, ReadOnly: true, Idempotent: true, OpenWorld: true}
+}
+
+func destructiveLocalTool(name, title, description string) mcp.ToolSpec {
 	return mcp.ToolSpec{Name: name, Title: title, Description: description, ReadOnly: false, Destructive: false, Idempotent: false, OpenWorld: false}
 }
 
-func unrestrictedCommandTool(name, title, description string) mcp.ToolSpec {
+func destructiveOpenWorldTool(name, title, description string) mcp.ToolSpec {
 	return mcp.ToolSpec{Name: name, Title: title, Description: description, ReadOnly: false, Destructive: false, Idempotent: false, OpenWorld: true}
 }
 

@@ -49,6 +49,31 @@ func TestLoadRejectsExcessiveForegroundYield(t *testing.T) {
 	}
 }
 
+func TestLoadOAuthConfiguration(t *testing.T) {
+	t.Setenv("CODEFORGE_WORKSPACE_ROOT", t.TempDir())
+	t.Setenv("CODEFORGE_STATE_DIR", t.TempDir())
+	t.Setenv("CODEFORGE_PUBLIC_URL", "https://codeforge.example.com/")
+	t.Setenv("CODEFORGE_OAUTH_REDIRECT_URI", "https://chatgpt.com/connector/oauth/example")
+	t.Setenv("CODEFORGE_OAUTH_CLIENT_ID", "chatgpt-test")
+	t.Setenv("CODEFORGE_API_KEY", "login-password")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.OAuthEnabled() || cfg.PublicURL != "https://codeforge.example.com" || cfg.OAuthClientID != "chatgpt-test" {
+		t.Fatalf("unexpected OAuth config: %+v", cfg)
+	}
+}
+
+func TestLoadRejectsPartialOAuthConfiguration(t *testing.T) {
+	t.Setenv("CODEFORGE_WORKSPACE_ROOT", t.TempDir())
+	t.Setenv("CODEFORGE_PUBLIC_URL", "https://codeforge.example.com")
+	t.Setenv("CODEFORGE_OAUTH_REDIRECT_URI", "")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected partial OAuth configuration error")
+	}
+}
+
 func TestLoadDerivesGlobalDefaultStateDirectory(t *testing.T) {
 	root := t.TempDir()
 	home := t.TempDir()

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -38,6 +39,23 @@ type Server struct {
 	tools map[string]toolEntry
 }
 
+type minimumLevelHandler struct {
+	slog.Handler
+	level slog.Level
+}
+
+func (h minimumLevelHandler) Enabled(ctx context.Context, level slog.Level) bool {
+	return level >= h.level && h.Handler.Enabled(ctx, level)
+}
+
+func (h minimumLevelHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return minimumLevelHandler{Handler: h.Handler.WithAttrs(attrs), level: h.level}
+}
+
+func (h minimumLevelHandler) WithGroup(name string) slog.Handler {
+	return minimumLevelHandler{Handler: h.Handler.WithGroup(name), level: h.level}
+}
+
 func (s *Server) SetAPIKey(apiKey string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -65,6 +83,7 @@ func NewServer(name, version, instructions string, logger *slog.Logger) *Server 
 	if logger == nil {
 		logger = slog.Default()
 	}
+	sdkLogger := slog.New(minimumLevelHandler{Handler: logger.Handler(), level: slog.LevelError})
 	return &Server{
 		name:         name,
 		version:      version,
@@ -72,7 +91,7 @@ func NewServer(name, version, instructions string, logger *slog.Logger) *Server 
 		logger:       logger,
 		sdk: sdkmcp.NewServer(
 			&sdkmcp.Implementation{Name: name, Version: version},
-			&sdkmcp.ServerOptions{Instructions: instructions, Logger: logger},
+			&sdkmcp.ServerOptions{Instructions: instructions, Logger: sdkLogger},
 		),
 		tools: make(map[string]toolEntry),
 	}
@@ -120,7 +139,7 @@ func AddTool[In, Out any](s *Server, spec ToolSpec, handler func(context.Context
 		output, err := logToolCall(ctx, s, spec.Name, "mcp", input, -1, func() (Out, error) {
 			return handler(ctx, input)
 		})
-		return nil, output, err
+		return nil, output, actionableToolError(spec.Name, err)
 	})
 
 	s.mu.Lock()
@@ -139,11 +158,39 @@ func AddTool[In, Out any](s *Server, spec ToolSpec, handler func(context.Context
 					return nil, fmt.Errorf("decode request body: %w", err)
 				}
 			}
-			return logToolCall(ctx, s, spec.Name, "rest", input, len(raw), func() (Out, error) {
+			output, err := logToolCall(ctx, s, spec.Name, "rest", input, len(raw), func() (Out, error) {
 				return handler(ctx, input)
 			})
+			return output, actionableToolError(spec.Name, err)
 		},
 	}
+}
+
+func actionableToolError(tool string, err error) error {
+	if err == nil {
+		return nil
+	}
+	message := strings.ToLower(err.Error())
+	next := "Review the tool description and arguments, then retry with corrected input."
+	switch {
+	case errors.Is(err, context.DeadlineExceeded) || strings.Contains(message, "timed out"):
+		next = "Retry with a narrower operation or a larger supported timeout; use job polling for retained commands."
+	case errors.Is(err, context.Canceled):
+		next = "Confirm the request is still needed, then retry the operation."
+	case strings.Contains(message, "stale") || strings.Contains(message, "snapshot") || strings.Contains(message, "line hash"):
+		next = "Read the file again in hashline mode and retry using the new snapshot and line hashes."
+	case strings.Contains(message, "plan mode"):
+		next = "Call plan with op=approve and then op=build before retrying this mutation."
+	case strings.Contains(message, "not found") || strings.Contains(message, "no such file"):
+		next = "Use find for paths or search for symbols, then retry with an existing target."
+	case strings.Contains(message, "required"):
+		next = "Supply the required field described by the tool input schema and retry."
+	case strings.Contains(message, "escapes workspace") || strings.Contains(message, "outside workspace"):
+		next = "Use a path inside the configured workspace, or use a read-only tool for external inspection."
+	case strings.Contains(message, "executable is required") || strings.Contains(message, "unavailable"):
+		next = "Install or configure the reported external tool, or use the documented fallback tool."
+	}
+	return fmt.Errorf("%s failed: %w Next action: %s", tool, err, next)
 }
 
 func logToolCall[Out any](ctx context.Context, s *Server, name, transport string, input any, inputBytes int, call func() (Out, error)) (Out, error) {
@@ -218,8 +265,12 @@ func truncateLogValue(value string, max int) string {
 	return value[:max] + "..."
 }
 
-func (s *Server) RunHTTP(ctx context.Context, addr string) error {
-	srv := &http.Server{Addr: addr, Handler: s.HTTPHandler()}
+func (s *Server) RunHTTP(ctx context.Context, addr string, handlers ...http.Handler) error {
+	handler := s.HTTPHandler()
+	if len(handlers) > 0 && handlers[0] != nil {
+		handler = handlers[0]
+	}
+	srv := &http.Server{Addr: addr, Handler: handler}
 	go func() {
 		<-ctx.Done()
 		srv.Close()
@@ -230,7 +281,7 @@ func (s *Server) RunHTTP(ctx context.Context, addr string) error {
 func (s *Server) HTTPHandler() http.Handler {
 	mcpHandler := sdkmcp.NewStreamableHTTPHandler(
 		func(_ *http.Request) *sdkmcp.Server { return s.sdk },
-		nil,
+		&sdkmcp.StreamableHTTPOptions{DisableLocalhostProtection: true},
 	)
 	mux := http.NewServeMux()
 	mux.Handle("/mcp", mcpHandler)
@@ -468,7 +519,7 @@ func firstHeaderValue(value string) string {
 }
 
 func forwardedProto(header string) string {
-	for _, part := range strings.Split(header, ";") {
+	for part := range strings.SplitSeq(header, ";") {
 		key, value, ok := strings.Cut(strings.TrimSpace(part), "=")
 		if ok && strings.EqualFold(key, "proto") {
 			return strings.Trim(strings.TrimSpace(value), `"`)

@@ -57,15 +57,33 @@ The HTTP server exposes:
 | `GET /openapi.json` | OpenAPI 3.1 document generated from the registered tools. |
 | `POST /tools/{tool_name}` | REST-style JSON call for a registered tool. |
 
-Set `CODEFORGE_API_KEY` to require authentication on `/mcp` and `/tools/*`. Use `Authorization: Bearer <key>` or `X-API-Key: <key>`. `/openapi.json` remains public. If `CODEFORGE_API_KEY` is unset, HTTP authentication is disabled.
+For clients that support static credentials, set `CODEFORGE_API_KEY` to require `Authorization: Bearer <key>` or `X-API-Key: <key>` on `/mcp` and `/tools/*`. `/openapi.json` remains public in this legacy mode. If no authentication variables are configured, HTTP authentication is disabled.
+
+### ChatGPT OAuth
+
+ChatGPT does not send custom API keys. CodeForge can host a minimal single-user OAuth authorization server using authorization code, mandatory PKCE S256, opaque one-hour access tokens, rotating 30-day refresh tokens, RFC 9728 protected-resource metadata, and persistent token storage at `CODEFORGE_STATE_DIR/oauth.db`.
+
+Configure:
+
+```bash
+export CODEFORGE_API_KEY='a-long-random-login-password'
+export CODEFORGE_PUBLIC_URL='https://codeforge.example.com'
+export CODEFORGE_OAUTH_REDIRECT_URI='https://chatgpt.com/connector/oauth/<callback-id>'
+export CODEFORGE_OAUTH_CLIENT_ID='codeforge-chatgpt' # optional default
+```
+
+In ChatGPT Developer mode, create an OAuth MCP app using `${CODEFORGE_PUBLIC_URL}/mcp`, the configured client ID, and no client secret. ChatGPT shows its exact callback URI while configuring the app; copy that value into `CODEFORGE_OAUTH_REDIRECT_URI`. On first authorization, CodeForge displays a browser login page where you enter `CODEFORGE_API_KEY`. The API key is not sent to ChatGPT.
+
+OAuth mode requires an externally reachable HTTPS URL. When enabled, direct API-key bearer access is disabled so it cannot bypass OAuth. The OAuth discovery endpoints and login/token endpoints remain public; MCP and REST tool calls require an audience-bound `codeforge:tools` access token.
 
 ## Tool Annotations
 
 | Profile | Tools | `readOnlyHint` | `destructiveHint` | `idempotentHint` | `openWorldHint` |
 |---|---|---:|---:|---:|---:|
-| Local read | `workspace`, `read`, `find`, `search`, `ast_grep`, `handoff`, `review` | `true` | `false` | `true` | `false` |
-| Local write | `plan`, `write`, `edit`, `ast_edit`, `lsp`, `todo` | `false` | `false` | `false` | `false` |
-| Command/job | `bash`, `job` | `false` | `false` | `false` | `true` |
+| Local read | `workspace`, `find`, `search`, `ast_grep`, `handoff`, `review` | `true` | `false` | `true` | `false` |
+| Read with network access | `read` | `true` | `false` | `true` | `true` |
+| Local mutation | `plan`, `write`, `edit`, `ast_edit`, `lsp`, `todo` | `false` | `true` | `false` | `false` |
+| Command/job | `bash`, `job` | `false` | `true` | `false` | `true` |
 
 These annotations describe capabilities to the MCP client; command execution remains governed by CodeForge configuration and the host environment.
 
@@ -233,6 +251,9 @@ CODEFORGE_PROCESS_TIMEOUT_SECONDS
 CODEFORGE_FOREGROUND_YIELD_MS
 CODEFORGE_HTTP_ADDRESS
 CODEFORGE_API_KEY
+CODEFORGE_PUBLIC_URL
+CODEFORGE_OAUTH_REDIRECT_URI
+CODEFORGE_OAUTH_CLIENT_ID
 ```
 
 Command policies:

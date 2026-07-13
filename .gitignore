@@ -3,3 +3,4 @@
 *.log
 /coverage.out
 /workspace/
+.slim/deepwork/

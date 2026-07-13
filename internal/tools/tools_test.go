@@ -152,13 +152,14 @@ func TestToolAnnotationsMatchHarnessCapabilities(t *testing.T) {
 		t.Fatal(err)
 	}
 	type expectedAnnotations struct {
-		readOnly   bool
-		idempotent bool
-		openWorld  bool
+		readOnly    bool
+		destructive bool
+		idempotent  bool
+		openWorld   bool
 	}
 	expected := map[string]expectedAnnotations{
 		"workspace": {readOnly: true, idempotent: true},
-		"read":      {readOnly: true, idempotent: true},
+		"read":      {readOnly: true, idempotent: true, openWorld: true},
 		"find":      {readOnly: true, idempotent: true},
 		"search":    {readOnly: true, idempotent: true},
 		"ast_grep":  {readOnly: true, idempotent: true},
@@ -170,8 +171,8 @@ func TestToolAnnotationsMatchHarnessCapabilities(t *testing.T) {
 		"ast_edit":  {},
 		"todo":      {},
 		"lsp":       {},
-		"bash":      {openWorld: true},
-		"job":       {openWorld: true},
+		"bash":      {},
+		"job":       {},
 	}
 	for _, tool := range listed.Tools {
 		want, ok := expected[tool.Name]
@@ -182,8 +183,28 @@ func TestToolAnnotationsMatchHarnessCapabilities(t *testing.T) {
 			t.Fatalf("tool %s has no annotations", tool.Name)
 		}
 		gotOpenWorld := tool.Annotations.OpenWorldHint != nil && *tool.Annotations.OpenWorldHint
-		if tool.Annotations.ReadOnlyHint != want.readOnly || tool.Annotations.IdempotentHint != want.idempotent || gotOpenWorld != want.openWorld {
-			t.Fatalf("tool %s annotations = {readOnly:%v idempotent:%v openWorld:%v}, want %+v", tool.Name, tool.Annotations.ReadOnlyHint, tool.Annotations.IdempotentHint, gotOpenWorld, want)
+		gotDestructive := tool.Annotations.DestructiveHint != nil && *tool.Annotations.DestructiveHint
+		if tool.Annotations.ReadOnlyHint != want.readOnly || gotDestructive != want.destructive || tool.Annotations.IdempotentHint != want.idempotent || gotOpenWorld != want.openWorld {
+			t.Fatalf("tool %s annotations = {readOnly:%v destructive:%v idempotent:%v openWorld:%v}, want %+v", tool.Name, tool.Annotations.ReadOnlyHint, gotDestructive, tool.Annotations.IdempotentHint, gotOpenWorld, want)
+		}
+	}
+}
+
+func TestToolDescriptionsGuideSelection(t *testing.T) {
+	registry, _ := testRegistry(t)
+	session := connectRegistry(t, registry)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	listed, err := session.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range listed.Tools {
+		if !strings.HasPrefix(tool.Description, "Use this") {
+			t.Fatalf("tool %s description is not selection-oriented: %q", tool.Name, tool.Description)
+		}
+		if len(tool.Description) < 100 {
+			t.Fatalf("tool %s description is too short to disambiguate: %q", tool.Name, tool.Description)
 		}
 	}
 }
