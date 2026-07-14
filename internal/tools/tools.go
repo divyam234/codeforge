@@ -41,6 +41,7 @@ type Registry struct {
 	Store            *storage.Store
 	Processes        *proc.Manager
 	ForegroundYield  time.Duration
+	Camofox          *CamofoxClient
 
 	mu            sync.Mutex
 	todoCache     map[string]*todoState
@@ -392,6 +393,7 @@ func (r *Registry) Register(server *mcp.Server) {
 	mcp.AddTool(server, destructiveLocalTool("lsp", "Inspect language tooling", "Use this for detected tooling, capabilities, and compiler-backed diagnostics. Do not request semantic actions unless capabilities reports them as available; rename and apply operations may modify files."), r.lsp)
 	mcp.AddTool(server, destructiveLocalTool("bash", "Run a foreground command", "Use this for normal Git, formatter, test, build, and diagnostic commands in cwd. Prefer argv; if the result is promoted to background, continue with job action=poll instead of starting the command again."), r.bash)
 	mcp.AddTool(server, destructiveLocalTool("job", "Manage retained processes", "Use this only for retained background work: start a known long-lived process, poll using next_cursor, write stdin, cancel, list, or forget. Do not use action=start for ordinary commands that bash can complete inline."), r.job)
+	r.registerCamofox(server)
 }
 
 func (r *Registry) workspaceInfo(ctx context.Context, input CWDInput) (WorkspaceOutput, error) {

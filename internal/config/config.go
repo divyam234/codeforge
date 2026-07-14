@@ -31,6 +31,11 @@ type Config struct {
 	PublicURL             string
 	OAuthRedirectURI      string
 	OAuthClientID         string
+	CamofoxURL            string
+	CamofoxAPIKey         string
+	CamofoxUserID         string
+	CamofoxSessionKey     string
+	CamofoxTimeout        time.Duration
 }
 
 func Load() (Config, error) {
@@ -107,6 +112,11 @@ func Load() (Config, error) {
 		PublicURL:             publicURL,
 		OAuthRedirectURI:      oauthRedirectURI,
 		OAuthClientID:         env("CODEFORGE_OAUTH_CLIENT_ID", "codeforge-chatgpt"),
+		CamofoxURL:            env("CODEFORGE_CAMOFOX_URL", "http://localhost:9377"),
+		CamofoxAPIKey:         strings.TrimSpace(os.Getenv("CODEFORGE_CAMOFOX_API_KEY")),
+		CamofoxUserID:         env("CODEFORGE_CAMOFOX_USER_ID", "codeforge"),
+		CamofoxSessionKey:     env("CODEFORGE_CAMOFOX_SESSION_KEY", "default"),
+		CamofoxTimeout:        time.Duration(envInt("CODEFORGE_CAMOFOX_TIMEOUT_SECONDS", 30)) * time.Second,
 	}, nil
 }
 

@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/google/jsonschema-go/jsonschema"
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -52,13 +53,17 @@ func (s *Server) SetAPIKey(apiKey string) {
 }
 
 type ToolSpec struct {
-	Name        string
-	Title       string
-	Description string
-	ReadOnly    bool
-	Destructive bool
-	Idempotent  bool
-	OpenWorld   bool
+	Name                  string
+	Title                 string
+	Description           string
+	ReadOnly              bool
+	Destructive           bool
+	Idempotent            bool
+	OpenWorld             bool
+	InputSchema           any
+	OutputSchema          any
+	InputSchemaTransform  func(*jsonschema.Schema)
+	OutputSchemaTransform func(*jsonschema.Schema)
 }
 
 func NewServer(name, version, instructions string, logger *slog.Logger) *Server {
@@ -103,10 +108,30 @@ func addTool[In, Out any](s *Server, spec ToolSpec, handler func(context.Context
 
 	openWorld := spec.OpenWorld
 	destructive := spec.Destructive
+	inputSchema := spec.InputSchema
+	if inputSchema == nil && spec.InputSchemaTransform != nil {
+		inferred, err := jsonschema.For[In](nil)
+		if err != nil {
+			panic("infer MCP input schema for " + spec.Name + ": " + err.Error())
+		}
+		spec.InputSchemaTransform(inferred)
+		inputSchema = inferred
+	}
+	outputSchema := spec.OutputSchema
+	if outputSchema == nil && spec.OutputSchemaTransform != nil {
+		inferred, err := jsonschema.For[Out](nil)
+		if err != nil {
+			panic("infer MCP output schema for " + spec.Name + ": " + err.Error())
+		}
+		spec.OutputSchemaTransform(inferred)
+		outputSchema = inferred
+	}
 	tool := &sdkmcp.Tool{
-		Name:        spec.Name,
-		Title:       spec.Title,
-		Description: spec.Description,
+		Name:         spec.Name,
+		Title:        spec.Title,
+		Description:  spec.Description,
+		InputSchema:  inputSchema,
+		OutputSchema: outputSchema,
 		Annotations: &sdkmcp.ToolAnnotations{
 			Title:           spec.Title,
 			ReadOnlyHint:    spec.ReadOnly,

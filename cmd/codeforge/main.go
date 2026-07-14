@@ -39,6 +39,11 @@ func run() int {
 		logger.Error("configuration error", "error", err)
 		return 2
 	}
+	camofox, err := tools.NewCamofoxClient(cfg.CamofoxURL, cfg.CamofoxAPIKey, cfg.CamofoxUserID, cfg.CamofoxSessionKey, cfg.CamofoxTimeout)
+	if err != nil {
+		logger.Error("CamoFox configuration error", "error", err)
+		return 2
+	}
 
 	processes := proc.NewManager(
 		cfg.WorkspaceRoot,
@@ -63,7 +68,7 @@ func run() int {
 	server := mcp.NewServer(
 		"CodeForge",
 		version,
-		"Use CodeForge for workspace-scoped software engineering. For substantial work or cwd changes, call workspace to inspect operational state and instructions to load applicable AGENTS.md files. Use find for unknown paths, search for text, ast_grep for syntax, read for an exact path, and publish_image when the model needs to view a local image. Before changing an existing file, call read mode=hashline, then edit with that snapshot and its line hashes; use write only for new files or intentional full replacement. Use bash for normal commands and job only to poll or control retained background work. For risky work use plan start, approve, then build. Validate changes before finishing substantial work.",
+		"Use CodeForge for workspace-scoped software engineering. For substantial work or cwd changes, call workspace to inspect operational state and instructions to load applicable AGENTS.md files. Use find for unknown paths, search for text, ast_grep for syntax, read for an exact path, and publish_image when the model needs to view a local image. Before changing an existing file, call read mode=hashline, then edit with that snapshot and its line hashes; use write only for new files or intentional full replacement. Use bash for normal commands and job only to poll or control retained background work. For browser work, call browser_snapshot before interacting, prefer stable element refs with browser_act, and use browser_evaluate only when snapshot-based actions are insufficient. For risky work use plan start, approve, then build. Validate changes before finishing substantial work.",
 		logger,
 	)
 	if !cfg.OAuthEnabled() {
@@ -72,6 +77,7 @@ func run() int {
 	(&tools.Registry{
 		Root: cfg.WorkspaceRoot, MaxFileBytes: cfg.MaxFileBytes, MaxSearchResults: cfg.MaxSearchResults,
 		MaxTreeEntries: cfg.MaxTreeEntries, AllowDelete: cfg.AllowDelete, Store: store, Processes: processes, ForegroundYield: cfg.ForegroundYield,
+		Camofox: camofox,
 	}).Register(server)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

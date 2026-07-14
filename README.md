@@ -206,6 +206,18 @@ Poll retained work with `job`:
 
 Semantic JSON-RPC actions such as `hover`, `definition`, `references`, `rename`, and `code_actions` return a clear unavailable result until a persistent language-server client is configured.
 
+## Browser Tools
+
+CodeForge uses CamoFox as the browser backend but exposes a smaller backend-neutral MCP surface: `browser_status`, `browser_control`, `browser_tabs`, `browser_navigate`, `browser_snapshot`, `browser_act`, `browser_inspect`, `browser_screenshot`, `browser_evaluate`, `browser_extract`, `browser_import_cookies`, `browser_close`, and `browser_trace`. Related OpenAPI operations are merged behind explicit `action`, `kind`, or `scope` fields; the Prometheus metrics endpoint is not exposed.
+
+Start the separate browser server first:
+
+```bash
+npx @askjo/camofox-browser
+```
+
+The tools connect to `http://localhost:9377` by default. Configured `userId` and the default `sessionKey` are injected by CodeForge. Browser snapshots expose stable accessibility refs, screenshots appear as MCP image content, and trace ZIP downloads are returned as base64 because MCP has no generic binary content type.
+
 ## Runtime State
 
 CodeForge initializes a SQLite database at:
@@ -248,6 +260,11 @@ CODEFORGE_API_KEY
 CODEFORGE_PUBLIC_URL
 CODEFORGE_OAUTH_REDIRECT_URI
 CODEFORGE_OAUTH_CLIENT_ID
+CODEFORGE_CAMOFOX_URL
+CODEFORGE_CAMOFOX_API_KEY
+CODEFORGE_CAMOFOX_USER_ID
+CODEFORGE_CAMOFOX_SESSION_KEY
+CODEFORGE_CAMOFOX_TIMEOUT_SECONDS
 ```
 
 Command policies:
