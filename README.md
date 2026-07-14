@@ -29,6 +29,7 @@ CodeForge is cwd-scoped. Pass `cwd` explicitly when working in a subdirectory. T
 | `workspace` | Inspect workspace root, resolved cwd, command policy, state DB, and workflow state. |
 | `instructions` | Load applicable AGENTS.md files in broad-to-specific scope order. |
 | `read` | Read files, directories, zip entries, SQLite tables/queries, notebooks, URLs, and `workspace://` paths. PDFs are supported when `pdftotext` is installed. |
+| `publish_image` | Return a local PNG, JPEG, WebP, or non-animated GIF as inline MCP image content for the model to view. |
 | `write` | Atomically create or replace a UTF-8 file, zip entry, or SQLite row. |
 | `edit` | Apply hash-anchored line edits against a `read` snapshot. |
 | `find` | Find paths using glob patterns such as `**/*.go`. |
@@ -77,7 +78,7 @@ OAuth mode requires an externally reachable HTTPS URL. When enabled, direct API-
 
 | Profile | Tools | `readOnlyHint` | `destructiveHint` | `idempotentHint` | `openWorldHint` |
 |---|---|---:|---:|---:|---:|
-| Local read | `workspace`, `instructions`, `find`, `search`, `ast_grep` | `true` | `false` | `true` | `false` |
+| Local read | `workspace`, `instructions`, `publish_image`, `find`, `search`, `ast_grep` | `true` | `false` | `true` | `false` |
 | Read with network access | `read` | `true` | `false` | `true` | `true` |
 | Local mutation | `plan`, `write`, `edit`, `ast_edit`, `lsp`, `todo`, `bash`, `job` | `false` | `false` | `false` | `false` |
 
@@ -85,7 +86,7 @@ These annotations describe capabilities to the MCP client; command execution rem
 
 ## Cwd-Scoped Operation
 
-`CODEFORGE_WORKSPACE_ROOT` is the allowed workspace root. Relative `cwd` values resolve below that root. Absolute `cwd` values must also stay inside the root after symlink resolution. The `read` tool can inspect absolute file and directory paths outside the workspace; mutating tools such as `write`, `edit`, and `ast_edit` remain workspace-confined.
+`CODEFORGE_WORKSPACE_ROOT` is the allowed workspace root. Relative `cwd` values resolve below that root. Absolute `cwd` values must also stay inside the root after symlink resolution. The `read` and `publish_image` tools can inspect absolute paths outside the workspace; mutating tools such as `write`, `edit`, and `ast_edit` remain workspace-confined.
 
 `workspace` returns the workspace root, resolved cwd, policies, and workflow state. Use `instructions` to load applicable `AGENTS.md` files from workspace/repo/ancestor directories in broad-to-specific order.
 
@@ -123,6 +124,16 @@ Example SQLite read:
 {
   "path": "app.db:notes",
   "query": "SELECT title FROM notes LIMIT 10"
+}
+```
+
+## Publishing Images
+
+`publish_image` sends image bytes inline in the MCP tool result so ChatGPT or another MCP client can view or analyze a local image. It does not host the file or create a public download URL. Relative paths resolve from `cwd`; absolute local paths are also accepted. Payloads are limited by `CODEFORGE_MAX_FILE_BYTES`.
+
+```json
+{
+  "path": "/home/me/screenshots/result.png"
 }
 ```
 

@@ -2,9 +2,14 @@ package tools
 
 import (
 	"archive/zip"
+	"bytes"
 	"context"
 	"database/sql"
 	"fmt"
+	"image"
+	"image/color"
+	"image/gif"
+	"image/png"
 	"io"
 	"log/slog"
 	"net/http"
@@ -126,7 +131,7 @@ func TestRegisterExposesCompactHarnessTools(t *testing.T) {
 			t.Fatalf("tool %s lacks typed schemas", tool.Name)
 		}
 	}
-	want := []string{"workspace", "instructions", "read", "write", "edit", "find", "search", "ast_grep", "ast_edit", "plan", "todo", "lsp", "bash", "job"}
+	want := []string{"workspace", "instructions", "read", "publish_image", "write", "edit", "find", "search", "ast_grep", "ast_edit", "plan", "todo", "lsp", "bash", "job"}
 	if len(listed.Tools) != len(want) {
 		t.Fatalf("tool count = %d, want %d: %#v", len(listed.Tools), len(want), names)
 	}
@@ -158,20 +163,21 @@ func TestToolAnnotationsMatchHarnessCapabilities(t *testing.T) {
 		openWorld   bool
 	}
 	expected := map[string]expectedAnnotations{
-		"workspace":    {readOnly: true, idempotent: true},
-		"instructions": {readOnly: true, idempotent: true},
-		"read":         {readOnly: true, idempotent: true, openWorld: true},
-		"find":         {readOnly: true, idempotent: true},
-		"search":       {readOnly: true, idempotent: true},
-		"ast_grep":     {readOnly: true, idempotent: true},
-		"plan":         {},
-		"write":        {},
-		"edit":         {},
-		"ast_edit":     {},
-		"todo":         {},
-		"lsp":          {},
-		"bash":         {},
-		"job":          {},
+		"workspace":     {readOnly: true, idempotent: true},
+		"instructions":  {readOnly: true, idempotent: true},
+		"read":          {readOnly: true, idempotent: true, openWorld: true},
+		"publish_image": {readOnly: true, idempotent: true},
+		"find":          {readOnly: true, idempotent: true},
+		"search":        {readOnly: true, idempotent: true},
+		"ast_grep":      {readOnly: true, idempotent: true},
+		"plan":          {},
+		"write":         {},
+		"edit":          {},
+		"ast_edit":      {},
+		"todo":          {},
+		"lsp":           {},
+		"bash":          {},
+		"job":           {},
 	}
 	for _, tool := range listed.Tools {
 		want, ok := expected[tool.Name]
@@ -329,6 +335,75 @@ func TestReadAllowsAbsolutePathsButMutationsStaySandboxed(t *testing.T) {
 	}
 	callError(t, session, "write", map[string]any{"path": filepath.Join(outside, "write.md"), "content": "nope"})
 	callError(t, session, "edit", map[string]any{"path": filePath, "snapshot": "bad", "edits": []any{map[string]any{"mode": "replace", "start_line": 1, "start_hash": "bad", "replacement": "nope"}}})
+}
+
+func TestPublishImageReturnsInlineImageContentFromAbsolutePath(t *testing.T) {
+	registry, _ := testRegistry(t)
+	session := connectRegistry(t, registry)
+	out := t.TempDir()
+	path := filepath.Join(out, "pixel.png")
+	var encoded bytes.Buffer
+	img := image.NewRGBA(image.Rect(0, 0, 1, 1))
+	img.Set(0, 0, color.RGBA{R: 0x25, G: 0x6f, B: 0xa1, A: 0xff})
+	if err := png.Encode(&encoded, img); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, encoded.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	result := call(t, session, "publish_image", map[string]any{"path": path})
+	if len(result.Content) != 1 {
+		t.Fatalf("content count = %d, want 1", len(result.Content))
+	}
+	published, ok := result.Content[0].(*sdkmcp.ImageContent)
+	if !ok || published.MIMEType != "image/png" || !bytes.Equal(published.Data, encoded.Bytes()) {
+		t.Fatalf("unexpected image content: %#v", result.Content[0])
+	}
+	metadata := result.StructuredContent.(map[string]any)
+	if metadata["path"] != filepath.ToSlash(path) || metadata["mime_type"] != "image/png" || metadata["bytes"] != float64(encoded.Len()) {
+		t.Fatalf("unexpected image metadata: %#v", metadata)
+	}
+}
+
+func TestPublishImageRejectsInvalidInputs(t *testing.T) {
+	registry, root := testRegistry(t)
+	session := connectRegistry(t, registry)
+	textPath := filepath.Join(root, "not-image.txt")
+	if err := os.WriteFile(textPath, []byte("not an image"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	unsupported := callError(t, session, "publish_image", map[string]any{"path": textPath})
+	if text, ok := unsupported.Content[0].(*sdkmcp.TextContent); !ok || !strings.Contains(text.Text, "unsupported image type") {
+		t.Fatalf("unexpected unsupported-format error: %#v", unsupported.Content)
+	}
+	callError(t, session, "publish_image", map[string]any{"path": root})
+	callError(t, session, "publish_image", map[string]any{"path": filepath.Join(root, "missing.png")})
+}
+
+func TestPublishImageRejectsAnimatedGIFAndOversizedFiles(t *testing.T) {
+	registry, root := testRegistry(t)
+	session := connectRegistry(t, registry)
+	palette := color.Palette{color.Black, color.White}
+	frame := image.NewPaletted(image.Rect(0, 0, 1, 1), palette)
+	var animated bytes.Buffer
+	if err := gif.EncodeAll(&animated, &gif.GIF{Image: []*image.Paletted{frame, frame}, Delay: []int{0, 1}}); err != nil {
+		t.Fatal(err)
+	}
+	animatedPath := filepath.Join(root, "animated.gif")
+	if err := os.WriteFile(animatedPath, animated.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	result := callError(t, session, "publish_image", map[string]any{"path": animatedPath})
+	if text, ok := result.Content[0].(*sdkmcp.TextContent); !ok || !strings.Contains(text.Text, "animated GIF") {
+		t.Fatalf("unexpected animated GIF error: %#v", result.Content)
+	}
+
+	registry.MaxFileBytes = 8
+	result = callError(t, session, "publish_image", map[string]any{"path": animatedPath})
+	if text, ok := result.Content[0].(*sdkmcp.TextContent); !ok || !strings.Contains(text.Text, "exceeds maximum") {
+		t.Fatalf("unexpected size-limit error: %#v", result.Content)
+	}
 }
 
 func TestReadWriteArchiveSQLiteURLAndInternalTargets(t *testing.T) {

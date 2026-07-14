@@ -77,6 +77,17 @@ func NewServer(name, version, instructions string, logger *slog.Logger) *Server 
 }
 
 func AddTool[In, Out any](s *Server, spec ToolSpec, handler func(context.Context, In) (Out, error)) {
+	addTool(s, spec, func(ctx context.Context, input In) (*sdkmcp.CallToolResult, Out, error) {
+		output, err := handler(ctx, input)
+		return nil, output, err
+	})
+}
+
+func AddContentTool[In, Out any](s *Server, spec ToolSpec, handler func(context.Context, In) (*sdkmcp.CallToolResult, Out, error)) {
+	addTool(s, spec, handler)
+}
+
+func addTool[In, Out any](s *Server, spec ToolSpec, handler func(context.Context, In) (*sdkmcp.CallToolResult, Out, error)) {
 	if spec.Name == "" {
 		panic("empty MCP tool name")
 	}
@@ -106,10 +117,14 @@ func AddTool[In, Out any](s *Server, spec ToolSpec, handler func(context.Context
 	}
 
 	sdkmcp.AddTool(s.sdk, tool, func(ctx context.Context, _ *sdkmcp.CallToolRequest, input In) (*sdkmcp.CallToolResult, Out, error) {
+		var result *sdkmcp.CallToolResult
+		var handlerOutput Out
 		output, err := logToolCall(ctx, s, spec.Name, "mcp", input, -1, func() (Out, error) {
-			return handler(ctx, input)
+			var err error
+			result, handlerOutput, err = handler(ctx, input)
+			return handlerOutput, err
 		})
-		return nil, output, actionableToolError(spec.Name, err)
+		return result, output, actionableToolError(spec.Name, err)
 	})
 
 	s.mu.Lock()

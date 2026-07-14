@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image/gif"
 	"io"
 	"net/http"
 	"os"
@@ -27,6 +28,7 @@ import (
 	proc "github.com/divyam234/codeforge/internal/process"
 	"github.com/divyam234/codeforge/internal/storage"
 	"github.com/divyam234/codeforge/internal/workspace"
+	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 	_ "modernc.org/sqlite"
 )
 
@@ -142,6 +144,18 @@ type ReadOutput struct {
 	Tables    []string              `json:"tables,omitempty"`
 	Rows      []map[string]any      `json:"rows,omitempty"`
 	Truncated bool                  `json:"truncated,omitempty"`
+}
+
+type PublishImageInput struct {
+	CWDInput
+	Path string `json:"path" jsonschema:"Image path relative to cwd, or an absolute local path. Supported formats: PNG, JPEG, WebP, and non-animated GIF."`
+}
+
+type PublishImageOutput struct {
+	CWD      string `json:"cwd"`
+	Path     string `json:"path"`
+	MIMEType string `json:"mime_type"`
+	Bytes    int    `json:"bytes"`
 }
 
 type WriteInput struct {
@@ -366,6 +380,7 @@ func (r *Registry) Register(server *mcp.Server) {
 	mcp.AddTool(server, readTool("workspace", "Inspect workspace", "Use this when you need the resolved cwd, workspace boundary, command policy, state database, or workflow mode. Do not use this to load repository instructions or read ordinary source files."), r.workspaceInfo)
 	mcp.AddTool(server, readTool("instructions", "Load repository instructions", "Use this to load applicable AGENTS.md files for a cwd in broad-to-specific scope order. Call it when starting substantial work or after changing cwd; do not use it to read ordinary documentation."), r.instructions)
 	mcp.AddTool(server, openWorldReadTool("read", "Read path or URL", "Use this when you know the exact file, directory, archive, database, notebook, PDF, or HTTP URL to inspect. Use mode=hashline before edit; do not use this to search unknown paths or content."), r.read)
+	mcp.AddContentTool(server, readTool("publish_image", "Show a local image", "Use this to make a PNG, JPEG, WebP, or non-animated GIF available for the model to view or analyze. The path may be relative to cwd or any absolute local path; do not use this for URLs, directories, text, PDFs, or downloadable file hosting."), r.publishImage)
 	mcp.AddTool(server, destructiveLocalTool("write", "Create or replace content", "Use this to create a new file or intentionally replace a complete file, archive entry, or SQLite row. For a small existing-file change use read(mode=hashline) followed by edit instead; provide expected_snapshot when replacing content."), r.write)
 	mcp.AddTool(server, destructiveLocalTool("edit", "Apply anchored file edits", "Use this for precise changes to an existing text file after read(mode=hashline). Supply the exact snapshot and line hashes from that read; do not guess anchors or use this for new files."), r.edit)
 	mcp.AddTool(server, readTool("find", "Find paths by glob", "Use this when you know a filename or glob pattern but not the exact path, such as **/*.go. It searches names only; use search for text content and read when the exact path is known."), r.find)
@@ -489,6 +504,58 @@ func (r *Registry) read(_ context.Context, input ReadInput) (ReadOutput, error) 
 		return ReadOutput{}, err
 	}
 	return ReadOutput{CWD: ws.Root, Path: file.Path, Type: "file", File: &file, Truncated: file.Truncated}, nil
+}
+
+func (r *Registry) publishImage(_ context.Context, input PublishImageInput) (*sdkmcp.CallToolResult, PublishImageOutput, error) {
+	ws, err := r.workspace(input.CWD)
+	if err != nil {
+		return nil, PublishImageOutput{}, err
+	}
+	abs, _, err := r.resolveReadPath(ws, input.Path)
+	if err != nil {
+		return nil, PublishImageOutput{}, err
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return nil, PublishImageOutput{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, PublishImageOutput{}, errors.New("image path must be a regular file")
+	}
+	if info.Size() > r.MaxFileBytes {
+		return nil, PublishImageOutput{}, fmt.Errorf("image size %d exceeds maximum %d bytes", info.Size(), r.MaxFileBytes)
+	}
+	file, err := os.Open(abs)
+	if err != nil {
+		return nil, PublishImageOutput{}, err
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, r.MaxFileBytes+1))
+	if err != nil {
+		return nil, PublishImageOutput{}, fmt.Errorf("read image: %w", err)
+	}
+	if int64(len(data)) > r.MaxFileBytes {
+		return nil, PublishImageOutput{}, fmt.Errorf("image exceeds maximum %d bytes", r.MaxFileBytes)
+	}
+	mimeType := http.DetectContentType(data)
+	switch mimeType {
+	case "image/png", "image/jpeg", "image/webp":
+	case "image/gif":
+		decoded, err := gif.DecodeAll(bytes.NewReader(data))
+		if err != nil {
+			return nil, PublishImageOutput{}, fmt.Errorf("decode GIF: %w", err)
+		}
+		if len(decoded.Image) != 1 {
+			return nil, PublishImageOutput{}, errors.New("animated GIF images are not supported")
+		}
+	default:
+		return nil, PublishImageOutput{}, fmt.Errorf("unsupported image type %q; use PNG, JPEG, WebP, or non-animated GIF", mimeType)
+	}
+	path := filepath.ToSlash(input.Path)
+	output := PublishImageOutput{CWD: ws.Root, Path: path, MIMEType: mimeType, Bytes: len(data)}
+	return &sdkmcp.CallToolResult{Content: []sdkmcp.Content{
+		&sdkmcp.ImageContent{Data: data, MIMEType: mimeType},
+	}}, output, nil
 }
 
 func (r *Registry) write(ctx context.Context, input WriteInput) (WriteOutput, error) {
