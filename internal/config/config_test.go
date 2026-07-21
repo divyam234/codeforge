@@ -28,6 +28,9 @@ func TestLoadStdioConfiguration(t *testing.T) {
 	if cfg.APIKey != "test-key" {
 		t.Fatalf("unexpected API key: %q", cfg.APIKey)
 	}
+	if cfg.CamofoxTimeout != 60*time.Second {
+		t.Fatalf("unexpected CamoFox timeout: %v", cfg.CamofoxTimeout)
+	}
 	if runtime.GOOS != "windows" && cfg.Shell == "" {
 		t.Fatal("default shell missing")
 	}

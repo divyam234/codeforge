@@ -116,7 +116,7 @@ func Load() (Config, error) {
 		CamofoxAPIKey:         strings.TrimSpace(os.Getenv("CODEFORGE_CAMOFOX_API_KEY")),
 		CamofoxUserID:         env("CODEFORGE_CAMOFOX_USER_ID", "codeforge"),
 		CamofoxSessionKey:     env("CODEFORGE_CAMOFOX_SESSION_KEY", "default"),
-		CamofoxTimeout:        time.Duration(envInt("CODEFORGE_CAMOFOX_TIMEOUT_SECONDS", 30)) * time.Second,
+		CamofoxTimeout:        time.Duration(envInt("CODEFORGE_CAMOFOX_TIMEOUT_SECONDS", 60)) * time.Second,
 	}, nil
 }
 

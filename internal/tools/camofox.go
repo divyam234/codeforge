@@ -39,7 +39,7 @@ func NewCamofoxClient(rawURL, apiKey, userID, sessionKey string, timeout time.Du
 		return nil, fmt.Errorf("CamoFox URL must include a host")
 	}
 	if timeout <= 0 {
-		timeout = 30 * time.Second
+		timeout = 60 * time.Second
 	}
 	if strings.TrimSpace(userID) == "" {
 		userID = "codeforge"
@@ -865,9 +865,31 @@ func (c *CamofoxClient) stats(ctx context.Context, in CamofoxTabInput) (CamofoxS
 	return objectAs[CamofoxStatsOutput](out, err)
 }
 func (c *CamofoxClient) screenshot(ctx context.Context, in CamofoxTabInput) (*sdkmcp.CallToolResult, CamofoxScreenshotOutput, error) {
-	out, err := c.tabGET(ctx, in.TabID, "/screenshot")
+	if err := validateTabID(in.TabID); err != nil {
+		return nil, CamofoxScreenshotOutput{}, err
+	}
+	resp, err := c.request(ctx, http.MethodGet, c.tabPath(in.TabID, "/screenshot"), url.Values{"userId": {c.userID}}, nil)
 	if err != nil {
 		return nil, CamofoxScreenshotOutput{}, err
+	}
+	defer resp.Body.Close()
+	raw, err := readLimited(resp.Body)
+	if err != nil {
+		return nil, CamofoxScreenshotOutput{}, fmt.Errorf("read CamoFox response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, CamofoxScreenshotOutput{}, camofoxHTTPError(resp, raw)
+	}
+	if strings.EqualFold(strings.TrimSpace(strings.Split(resp.Header.Get("Content-Type"), ";")[0]), "image/png") {
+		if len(raw) == 0 {
+			return nil, CamofoxScreenshotOutput{}, fmt.Errorf("CamoFox screenshot data is empty")
+		}
+		shot := CamofoxScreenshot{Data: base64.StdEncoding.EncodeToString(raw), MIMEType: "image/png"}
+		return &sdkmcp.CallToolResult{Content: []sdkmcp.Content{&sdkmcp.ImageContent{Data: raw, MIMEType: shot.MIMEType}}}, CamofoxScreenshotOutput{Screenshot: shot}, nil
+	}
+	var out CamofoxObject
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, CamofoxScreenshotOutput{}, fmt.Errorf("decode CamoFox response: %w", err)
 	}
 	shot, err := parseScreenshot(out)
 	if err != nil {
@@ -1053,7 +1075,7 @@ func (c *CamofoxClient) request(ctx context.Context, method, path string, query 
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	req.Header.Set("Accept", "application/json, text/plain, application/zip")
+	req.Header.Set("Accept", "application/json, image/png, text/plain, application/zip")
 	if c.apiKey != "" {
 		req.Header.Set("Authorization", "Bearer "+c.apiKey)
 	}
