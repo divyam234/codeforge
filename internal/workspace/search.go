@@ -1,18 +1,18 @@
 package workspace
 
 import (
-	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
-func (w *Workspace) Search(query, path, glob string, regexMode, caseSensitive, includeHidden bool, maxResults int) ([]SearchMatch, bool, error) {
+func (w *Workspace) Search(query, path, glob string, excludeGlobs []string, regexMode, caseSensitive, word, includeHidden bool, maxResults int) ([]SearchMatch, bool, error) {
 	if query == "" {
 		return nil, false, errors.New("query is required")
 	}
@@ -30,22 +30,28 @@ func (w *Workspace) Search(query, path, glob string, regexMode, caseSensitive, i
 	if !caseSensitive {
 		pattern = "(?i)" + pattern
 	}
+	if word {
+		pattern = `\b(?:` + pattern + `)\b`
+	}
 	re, err := regexp.Compile(pattern)
 	if err != nil {
 		return nil, false, fmt.Errorf("invalid regular expression: %w", err)
 	}
-	var globRE *regexp.Regexp
+	var includeRE *regexp.Regexp
 	if strings.TrimSpace(glob) != "" {
-		globRE, err = compileGlob(glob)
+		includeRE, err = compileGlob(glob)
 		if err != nil {
 			return nil, false, err
 		}
 	}
-	matches := make([]SearchMatch, 0, min(maxResults, 64))
-	truncated := false
+	excludeREs, err := compileGlobs(excludeGlobs)
+	if err != nil {
+		return nil, false, err
+	}
+	matches := make([]SearchMatch, 0, min(maxResults+1, 64))
 	err = filepath.WalkDir(base, func(current string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
-			return nil
+			return walkErr
 		}
 		if d.IsDir() {
 			if current != base && shouldSkipDir(d.Name(), includeHidden) {
@@ -57,55 +63,82 @@ func (w *Workspace) Search(query, path, glob string, regexMode, caseSensitive, i
 			return nil
 		}
 		rel := w.Relative(current)
-		if globRE != nil && !globRE.MatchString(rel) && !globRE.MatchString(d.Name()) {
+		if includeRE != nil && !includeRE.MatchString(rel) && !includeRE.MatchString(d.Name()) {
+			return nil
+		}
+		if matchesAnyGlob(excludeREs, rel, d.Name()) {
 			return nil
 		}
 		info, err := d.Info()
-		if err != nil || !info.Mode().IsRegular() || info.Size() > w.MaxFileBytes {
-			return nil
-		}
-		file, err := os.Open(current)
 		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() || info.Size() > w.MaxFileBytes {
 			return nil
 		}
-		stop, scanErr := scanFile(file, re, rel, maxResults-len(matches), &matches)
-		_ = file.Close()
-		if scanErr != nil {
+		data, err := os.ReadFile(current)
+		if err != nil {
+			return err
+		}
+		if bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
 			return nil
 		}
-		if stop || len(matches) >= maxResults {
-			truncated = true
+		if scanText(string(data), re, rel, maxResults+1-len(matches), &matches) {
 			return fs.SkipAll
 		}
 		return nil
 	})
-	return matches, truncated, err
+	if err != nil {
+		return nil, false, err
+	}
+	truncated := len(matches) > maxResults
+	if truncated {
+		matches = matches[:maxResults]
+	}
+	return matches, truncated, nil
 }
 
-func scanFile(file *os.File, re *regexp.Regexp, path string, remaining int, matches *[]SearchMatch) (bool, error) {
+func scanText(content string, re *regexp.Regexp, path string, remaining int, matches *[]SearchMatch) bool {
 	if remaining <= 0 {
-		return true, nil
+		return true
 	}
-	scanner := bufio.NewScanner(io.LimitReader(file, 8<<20))
-	scanner.Buffer(make([]byte, 64*1024), 2<<20)
-	lineNo := 0
-	for scanner.Scan() {
-		lineNo++
-		line := scanner.Text()
-		if strings.HasSuffix(line, "\r") {
-			line = strings.TrimSuffix(line, "\r")
-		}
+	for lineNo, line := range strings.Split(content, "\n") {
+		line = strings.TrimSuffix(line, "\r")
 		loc := re.FindStringIndex(line)
 		if loc == nil {
 			continue
 		}
 		*matches = append(*matches, SearchMatch{
-			Path: path, Line: lineNo, Column: loc[0] + 1, LineHash: lineHash(line), Preview: trimPreview(line, 500),
+			Path: path, Line: lineNo + 1, Column: loc[0] + 1, LineHash: LineHash(line), Preview: trimPreview(line, 500),
 		})
 		remaining--
 		if remaining == 0 {
-			return true, nil
+			return true
 		}
 	}
-	return false, scanner.Err()
+	return false
+}
+
+func compileGlobs(patterns []string) ([]*regexp.Regexp, error) {
+	compiled := make([]*regexp.Regexp, 0, len(patterns))
+	for _, pattern := range patterns {
+		if strings.TrimSpace(pattern) == "" {
+			continue
+		}
+		re, err := compileGlob(pattern)
+		if err != nil {
+			return nil, err
+		}
+		compiled = append(compiled, re)
+	}
+	return compiled, nil
+}
+
+func matchesAnyGlob(patterns []*regexp.Regexp, path, name string) bool {
+	for _, pattern := range patterns {
+		if pattern.MatchString(path) || pattern.MatchString(name) {
+			return true
+		}
+	}
+	return false
 }

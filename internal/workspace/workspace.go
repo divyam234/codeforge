@@ -163,7 +163,7 @@ func (w *Workspace) Tree(path string, depth, maxEntries int, includeHidden bool)
 	return entries, truncated, err
 }
 
-func (w *Workspace) Find(pattern, path string, includeHidden bool, maxResults int) ([]string, bool, error) {
+func (w *Workspace) Find(pattern, path string, excludeGlobs []string, includeHidden bool, maxResults int) ([]string, bool, error) {
 	if strings.TrimSpace(pattern) == "" {
 		return nil, false, errors.New("pattern is required")
 	}
@@ -171,6 +171,10 @@ func (w *Workspace) Find(pattern, path string, includeHidden bool, maxResults in
 		maxResults = w.MaxSearchResults
 	}
 	matcher, err := compileGlob(pattern)
+	if err != nil {
+		return nil, false, err
+	}
+	excludeREs, err := compileGlobs(excludeGlobs)
 	if err != nil {
 		return nil, false, err
 	}
@@ -194,6 +198,9 @@ func (w *Workspace) Find(pattern, path string, includeHidden bool, maxResults in
 			return nil
 		}
 		rel := w.Relative(current)
+		if matchesAnyGlob(excludeREs, rel, d.Name()) {
+			return nil
+		}
 		if matcher.MatchString(rel) || matcher.MatchString(d.Name()) {
 			if len(matches) >= maxResults {
 				truncated = true
@@ -237,6 +244,15 @@ func compileGlob(pattern string) (*regexp.Regexp, error) {
 		return nil, fmt.Errorf("invalid glob: %w", err)
 	}
 	return re, nil
+}
+
+func GlobMatches(pattern, path string) (bool, error) {
+	matcher, err := compileGlob(pattern)
+	if err != nil {
+		return false, err
+	}
+	path = filepath.ToSlash(path)
+	return matcher.MatchString(path) || matcher.MatchString(filepath.Base(path)), nil
 }
 
 func (w *Workspace) Move(from, to string, overwrite bool) error {

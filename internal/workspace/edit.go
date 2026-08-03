@@ -11,13 +11,16 @@ import (
 	"unicode/utf8"
 )
 
+const maxEditRangeLines = 100
+
 type HashEdit struct {
-	Mode        string `json:"mode,omitempty"`
-	StartLine   int    `json:"start_line"`
-	StartHash   string `json:"start_hash"`
-	EndLine     int    `json:"end_line,omitempty"`
-	EndHash     string `json:"end_hash,omitempty"`
-	Replacement string `json:"replacement,omitempty"`
+	Mode            string `json:"mode,omitempty" jsonschema:"Edit mode: replace, insert_before, or insert_after. Defaults to replace."`
+	StartLine       int    `json:"start_line" jsonschema:"One-based anchor line from a hashline read."`
+	StartHash       string `json:"start_hash" jsonschema:"Line hash shown after start_line in a hashline read; do not calculate or guess it."`
+	EndLine         int    `json:"end_line,omitempty" jsonschema:"Inclusive final line for a multi-line replacement. Omit for one-line replacement and insert modes."`
+	EndHash         string `json:"end_hash,omitempty" jsonschema:"Line hash for end_line. Required for a multi-line replacement."`
+	Replacement     string `json:"replacement,omitempty" jsonschema:"Replacement or inserted text. Empty replacement deletes a replace range."`
+	AllowLargeRange bool   `json:"allow_large_range,omitempty" jsonschema:"Must be true to replace more than 100 lines. Use only for an intentional broad rewrite."`
 }
 
 type EditResult struct {
@@ -76,7 +79,7 @@ func (w *Workspace) EditFile(path, expectedSnapshot string, edits []HashEdit) (E
 	updated := bytes.Clone(doc.data)
 	firstLine := len(doc.lines)
 	for _, edit := range resolved {
-		updated = append(updated[:edit.start], append(edit.replacement, updated[edit.end:]...)...)
+		updated = spliceBytes(updated, edit.start, edit.end, edit.replacement)
 		if edit.line < firstLine {
 			firstLine = edit.line
 		}
@@ -124,8 +127,8 @@ func resolveHashEdit(doc document, edit HashEdit) (resolvedEdit, error) {
 		return resolvedEdit{}, fmt.Errorf("start_line %d is outside 1..%d", edit.StartLine, len(doc.lines))
 	}
 	startLine := doc.lines[edit.StartLine-1]
-	if edit.StartHash == "" || !sameHash(edit.StartHash, lineHash(startLine.Text)) {
-		return resolvedEdit{}, fmt.Errorf("stale start anchor at line %d: expected hash %s, current hash %s", edit.StartLine, edit.StartHash, lineHash(startLine.Text))
+	if edit.StartHash == "" || !sameHash(edit.StartHash, LineHash(startLine.Text)) {
+		return resolvedEdit{}, fmt.Errorf("stale start anchor at line %d: expected hash %s, current hash %s", edit.StartLine, edit.StartHash, LineHash(startLine.Text))
 	}
 	replacement := normalizeNewlines(edit.Replacement, doc.newline)
 
@@ -152,6 +155,9 @@ func resolveHashEdit(doc document, edit HashEdit) (resolvedEdit, error) {
 		if endLineNumber < edit.StartLine || endLineNumber > len(doc.lines) {
 			return resolvedEdit{}, fmt.Errorf("end_line %d is outside %d..%d", endLineNumber, edit.StartLine, len(doc.lines))
 		}
+		if endLineNumber-edit.StartLine+1 > maxEditRangeLines && !edit.AllowLargeRange {
+			return resolvedEdit{}, fmt.Errorf("replacement spans %d lines; set allow_large_range=true only if this broad rewrite is intentional", endLineNumber-edit.StartLine+1)
+		}
 		endLine := doc.lines[endLineNumber-1]
 		if edit.EndHash == "" {
 			if endLineNumber == edit.StartLine {
@@ -160,14 +166,22 @@ func resolveHashEdit(doc document, edit HashEdit) (resolvedEdit, error) {
 				return resolvedEdit{}, errors.New("end_hash is required for a multi-line replacement")
 			}
 		}
-		if !sameHash(edit.EndHash, lineHash(endLine.Text)) {
-			return resolvedEdit{}, fmt.Errorf("stale end anchor at line %d: expected hash %s, current hash %s", endLineNumber, edit.EndHash, lineHash(endLine.Text))
+		if !sameHash(edit.EndHash, LineHash(endLine.Text)) {
+			return resolvedEdit{}, fmt.Errorf("stale end anchor at line %d: expected hash %s, current hash %s", endLineNumber, edit.EndHash, LineHash(endLine.Text))
 		}
 		if endLine.Ending != "" && replacement != "" && !endsWithNewline(replacement) {
 			replacement += doc.newline
 		}
 		return resolvedEdit{start: startLine.Start, end: endLine.End, replacement: []byte(replacement), line: edit.StartLine, mode: mode}, nil
 	}
+}
+
+func spliceBytes(data []byte, start, end int, replacement []byte) []byte {
+	updated := make([]byte, 0, len(data)-(end-start)+len(replacement))
+	updated = append(updated, data[:start]...)
+	updated = append(updated, replacement...)
+	updated = append(updated, data[end:]...)
+	return updated
 }
 
 func validateNonOverlapping(edits []resolvedEdit) error {

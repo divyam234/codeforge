@@ -81,7 +81,7 @@ func (w *Workspace) ReadFile(path string, startLine, endLine int, mode string) (
 	for i := startLine; i <= endLine; i++ {
 		line := doc.lines[i-1]
 		if mode == "hashline" {
-			fmt.Fprintf(&out, "%d:%s|%s", i, lineHash(line.Text), line.Text)
+			fmt.Fprintf(&out, "%d:%s|%s", i, LineHash(line.Text), line.Text)
 		} else {
 			fmt.Fprintf(&out, "%d\t%s", i, line.Text)
 		}
@@ -245,7 +245,7 @@ func snapshot(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func lineHash(text string) string {
+func LineHash(text string) string {
 	sum := sha256.Sum256([]byte(text))
 	return hex.EncodeToString(sum[:8])
 }

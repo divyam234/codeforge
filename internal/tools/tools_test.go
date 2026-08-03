@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"image"
 	"image/color"
@@ -211,7 +212,106 @@ func TestToolDescriptionsGuideSelection(t *testing.T) {
 		if len(tool.Description) < 100 {
 			t.Fatalf("tool %s description is too short to disambiguate: %q", tool.Name, tool.Description)
 		}
+		if tool.Name == "read" && (!strings.Contains(tool.Description, "500 lines or fewer") || !strings.Contains(tool.Description, "omit start_line and end_line") || !strings.Contains(tool.Description, "instead of rereading")) {
+			t.Fatalf("read description does not guide efficient file inspection: %q", tool.Description)
+		}
+		if tool.Name == "read" {
+			schema, err := json.Marshal(tool.InputSchema)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []string{"expected to exceed 500 lines", "omit both bounds", "entire file once"} {
+				if !strings.Contains(string(schema), want) {
+					t.Fatalf("read input schema missing %q: %s", want, schema)
+				}
+			}
+		}
+		if tool.Name == "edit" && (!strings.Contains(tool.Description, "batch known non-overlapping changes") || !strings.Contains(tool.Description, "over 100 lines") || !strings.Contains(tool.Description, "stale inputs are rejected")) {
+			t.Fatalf("edit description does not guide safe file mutation: %q", tool.Description)
+		}
+		if tool.Name == "bash" && (!strings.Contains(tool.Description, "Do not use Python") || !strings.Contains(tool.Description, "ad hoc file edits")) {
+			t.Fatalf("bash description does not direct file changes to native tools: %q", tool.Description)
+		}
+		if (tool.Name == "find" || tool.Name == "search") && (!strings.Contains(tool.Description, "ripgrep") || !strings.Contains(tool.Description, "instead of paging")) {
+			t.Fatalf("%s description does not guide efficient search: %q", tool.Name, tool.Description)
+		}
+		if tool.Name == "edit" {
+			schema, err := json.Marshal(tool.InputSchema)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []string{"Exact snapshot returned", "do not calculate or guess it", "applied atomically", "Empty replacement deletes", "allow_large_range", "more than 100 lines"} {
+				if !strings.Contains(string(schema), want) {
+					t.Fatalf("edit input schema missing %q: %s", want, schema)
+				}
+			}
+		}
+		if tool.Name == "search" {
+			schema, err := json.Marshal(tool.InputSchema)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []string{"exclude_globs", "include_ignored", "whole word"} {
+				if !strings.Contains(string(schema), want) {
+					t.Fatalf("search input schema missing %q: %s", want, schema)
+				}
+			}
+		}
 	}
+}
+
+func TestReadReturnsMoreThanTwoThousandLinesInOneCall(t *testing.T) {
+	registry, root := testRegistry(t)
+	content := strings.Repeat("line\n", 2499) + "last"
+	if err := os.WriteFile(filepath.Join(root, "large.txt"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	session := connectRegistry(t, registry)
+	result := call(t, session, "read", map[string]any{"path": "large.txt", "mode": "plain"}).StructuredContent.(map[string]any)
+	file := result["file"].(map[string]any)
+	if file["start_line"] != float64(1) || file["end_line"] != float64(2500) || file["total_lines"] != float64(2500) {
+		t.Fatalf("unexpected whole-file range metadata: %#v", file)
+	}
+	if file["truncated"] != false {
+		t.Fatalf("whole-file read was truncated: %#v", file)
+	}
+	readContent := file["content"].(string)
+	if !strings.HasPrefix(readContent, "1\tline\n") || !strings.HasSuffix(readContent, "2500\tlast") {
+		t.Fatalf("whole-file content is incomplete: first/last lines missing")
+	}
+}
+
+func TestEditAppliesMultipleAnchoredChangesAndRejectsStaleSnapshotOverMCP(t *testing.T) {
+	registry, _ := testRegistry(t)
+	session := connectRegistry(t, registry)
+	call(t, session, "write", map[string]any{"path": "edit.txt", "content": "one\ntwo\nthree\n", "create_only": true})
+
+	read := call(t, session, "read", map[string]any{"path": "edit.txt", "mode": "hashline"}).StructuredContent.(map[string]any)
+	file := read["file"].(map[string]any)
+	content := file["content"].(string)
+	firstLine, firstHash := hashlineFor(t, content, "one")
+	lastLine, lastHash := hashlineFor(t, content, "three")
+	result := call(t, session, "edit", map[string]any{
+		"path": "edit.txt", "snapshot": file["snapshot"],
+		"edits": []any{
+			map[string]any{"mode": "replace", "start_line": firstLine, "start_hash": firstHash, "replacement": "ONE"},
+			map[string]any{"mode": "insert_after", "start_line": lastLine, "start_hash": lastHash, "replacement": "four"},
+		},
+	}).StructuredContent.(map[string]any)
+	editResult := result["result"].(map[string]any)
+	if editResult["edits"] != float64(2) || !strings.Contains(editResult["preview"].(map[string]any)["content"].(string), "ONE") {
+		t.Fatalf("unexpected edit result: %#v", editResult)
+	}
+
+	updated := call(t, session, "read", map[string]any{"path": "edit.txt", "mode": "plain"}).StructuredContent.(map[string]any)
+	if got := updated["file"].(map[string]any)["content"].(string); !strings.Contains(got, "1\tONE") || !strings.Contains(got, "4\tfour") {
+		t.Fatalf("multiple edits were not applied: %q", got)
+	}
+	callError(t, session, "edit", map[string]any{
+		"path": "edit.txt", "snapshot": file["snapshot"],
+		"edits": []any{map[string]any{"start_line": firstLine, "start_hash": firstHash, "replacement": "stale"}},
+	})
 }
 
 func TestCWDScopedReadWriteEditFindAndSearch(t *testing.T) {
@@ -235,11 +335,11 @@ func TestCWDScopedReadWriteEditFindAndSearch(t *testing.T) {
 		t.Fatalf("unexpected directory read: %#v", dir)
 	}
 	found := call(t, session, "find", map[string]any{"cwd": "one", "pattern": "**/*.go"}).StructuredContent.(map[string]any)
-	if paths := found["paths"].([]any); len(paths) != 1 || paths[0] != "pkg/a.go" {
+	if paths := found["paths"].([]any); found["backend"] != "native" || len(paths) != 1 || paths[0] != "pkg/a.go" {
 		t.Fatalf("unexpected find result: %#v", found)
 	}
 	searched := call(t, session, "search", map[string]any{"cwd": "one", "query": "Alpha", "glob": "**/*.go", "case_sensitive": true}).StructuredContent.(map[string]any)
-	if len(searched["matches"].([]any)) != 1 {
+	if searched["backend"] != "native" || len(searched["matches"].([]any)) != 1 {
 		t.Fatalf("unexpected search result: %#v", searched)
 	}
 	miss := call(t, session, "search", map[string]any{"cwd": "one", "query": "Beta", "glob": "**/*.go", "case_sensitive": true}).StructuredContent.(map[string]any)
@@ -685,8 +785,20 @@ func TestPromptContainsCoordinationGuidance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if len(data) > 8000 {
+		t.Fatalf("PROMPT.md is %d bytes; project instructions are limited to 8000", len(data))
+	}
 	content := string(data)
-	for _, want := range []string{"PLAN FORMAT", "Validation", "A valid plan must cite evidence", "tool-call budget"} {
+	for _, want := range []string{
+		"PLAN FORMAT",
+		"Validation",
+		"A valid plan must cite evidence",
+		"tool-call budget",
+		"Read small files completely in one call",
+		"Reuse content, snapshots, and hashes already returned",
+		"Batch known non-overlapping changes",
+		"not ad hoc Python",
+	} {
 		if !strings.Contains(content, want) {
 			t.Fatalf("PROMPT.md missing %q", want)
 		}

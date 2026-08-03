@@ -218,20 +218,73 @@ func TestEditFileRejectsStaleAnchorSnapshotAndOverlap(t *testing.T) {
 	}
 }
 
+func TestEditFileMultipleEditsPreserveUntouchedContent(t *testing.T) {
+	w := testWorkspace(t)
+	writeTestFile(t, w, "a.txt", "alpha\nbeta\ngamma\ndelta\nepsilon")
+	read, err := w.ReadFile("a.txt", 0, 0, "hashline")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := parseHashlineOutput(t, read.Content)
+
+	_, err = w.EditFile("a.txt", read.Snapshot, []HashEdit{
+		{Mode: "insert_before", StartLine: 1, StartHash: lines[1], Replacement: "start"},
+		{Mode: "replace", StartLine: 2, StartHash: lines[2], Replacement: "BETA-LONGER"},
+		{Mode: "replace", StartLine: 4, StartHash: lines[4], Replacement: "d"},
+		{Mode: "insert_after", StartLine: 5, StartHash: lines[5], Replacement: "finish"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(w.Root, "a.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := string(data), "start\nalpha\nBETA-LONGER\ngamma\nd\nepsilon\nfinish"; got != want {
+		t.Fatalf("multiple edits corrupted untouched content: got %q want %q", got, want)
+	}
+}
+
+func TestEditFileRequiresOptInForLargeReplacement(t *testing.T) {
+	w := testWorkspace(t)
+	content := strings.Repeat("same\n", maxEditRangeLines+1)
+	writeTestFile(t, w, "a.txt", content)
+	read, err := w.ReadFile("a.txt", 0, 0, "hashline")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := parseHashlineOutput(t, read.Content)
+	edit := HashEdit{
+		StartLine:   1,
+		StartHash:   lines[1],
+		EndLine:     maxEditRangeLines + 1,
+		EndHash:     lines[maxEditRangeLines+1],
+		Replacement: "replacement",
+	}
+	if _, err := w.EditFile("a.txt", read.Snapshot, []HashEdit{edit}); err == nil || !strings.Contains(err.Error(), "allow_large_range") {
+		t.Fatalf("expected large-range guardrail error, got %v", err)
+	}
+
+	edit.AllowLargeRange = true
+	if _, err := w.EditFile("a.txt", read.Snapshot, []HashEdit{edit}); err != nil {
+		t.Fatalf("explicit large replacement failed: %v", err)
+	}
+}
+
 func TestSearchFindTreeMoveDelete(t *testing.T) {
 	w := testWorkspace(t)
 	writeTestFile(t, w, "pkg/a.go", "package pkg\nfunc Alpha() {}\n")
 	writeTestFile(t, w, "pkg/b.txt", "alpha\n")
 	writeTestFile(t, w, ".hidden/x.go", "Alpha\n")
 
-	matches, truncated, err := w.Search("Alpha", "", "**/*.go", false, true, false, 10)
+	matches, truncated, err := w.Search("Alpha", "", "**/*.go", nil, false, true, false, false, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if truncated || len(matches) != 1 || matches[0].Path != "pkg/a.go" || matches[0].LineHash == "" {
 		t.Fatalf("unexpected search: %+v truncated=%v", matches, truncated)
 	}
-	files, _, err := w.Find("**/*.go", "", false, 10)
+	files, _, err := w.Find("**/*.go", "", nil, false, 10)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -250,6 +303,36 @@ func TestSearchFindTreeMoveDelete(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(w.Root, "pkg/c.txt")); !os.IsNotExist(err) {
 		t.Fatalf("file still exists: %v", err)
+	}
+}
+
+func TestNativeSearchWordExclusionsBinaryAndExactTruncation(t *testing.T) {
+	w := testWorkspace(t)
+	writeTestFile(t, w, "a.go", "cat concatenate\nAlpha\n")
+	writeTestFile(t, w, "a_test.go", "cat\n")
+	writeTestFile(t, w, "binary.go", string([]byte{'c', 'a', 't', 0, '\n'}))
+
+	matches, truncated, err := w.Search("cat", "", "**/*.go", []string{"**/*_test.go"}, false, true, true, false, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if truncated || len(matches) != 1 || matches[0].Path != "a.go" || matches[0].Column != 1 {
+		t.Fatalf("unexpected exact-limit search: %+v truncated=%v", matches, truncated)
+	}
+
+	matches, truncated, err = w.Search("Alpha|cat", "", "**/*.go", []string{"**/*_test.go"}, true, true, true, false, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !truncated || len(matches) != 1 {
+		t.Fatalf("expected a correctly truncated search: %+v truncated=%v", matches, truncated)
+	}
+	paths, _, err := w.Find("**/*.go", "", []string{"**/*_test.go", "binary.go"}, false, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(paths) != 1 || paths[0] != "a.go" {
+		t.Fatalf("find exclusions failed: %#v", paths)
 	}
 }
 

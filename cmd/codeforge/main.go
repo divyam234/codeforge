@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/exec"
 	"os/signal"
 	"syscall"
 
@@ -54,6 +55,7 @@ func run() int {
 		cfg.MaxProcessOutput,
 		cfg.DefaultProcessTimeout,
 	)
+	ripgrepPath, _ := exec.LookPath("rg")
 	store, err := storage.Open(cfg.StateDir)
 	if err != nil {
 		logger.Error("storage error", "error", err)
@@ -68,14 +70,14 @@ func run() int {
 	server := mcp.NewServer(
 		"CodeForge",
 		version,
-		"Use CodeForge for workspace-scoped software engineering. For substantial work or cwd changes, call workspace to inspect operational state and instructions to load applicable AGENTS.md files. Use find for unknown paths, search for text, ast_grep for syntax, read for an exact path, and publish_image when the model needs to view a local image. Before changing an existing file, call read mode=hashline, then edit with that snapshot and its line hashes; use write only for new files or intentional full replacement. Use bash for normal commands and job only to poll or control retained background work. For browser work, call browser_snapshot before interacting, prefer stable element refs with browser_act, and use browser_evaluate only when snapshot-based actions are insufficient. For risky work use plan start, approve, then build. Validate changes before finishing substantial work.",
+		"Use CodeForge for workspace-scoped software engineering. For substantial work or cwd changes, call workspace to inspect operational state and instructions to load applicable AGENTS.md files. Use find for unknown paths, search for text, ast_grep for syntax, and read for an exact path. Read small files completely, reuse unchanged content and hashline snapshots, and batch anchored changes with edit. Use write for file creation or complete replacement. Do not use Python or shell commands for ad hoc file edits; reserve bash for Git, formatters, generators, migrations, tests, builds, and diagnostics. Use job only to poll or control retained background work. For risky work use plan start, approve, then build. Validate changes before finishing substantial work.",
 		logger,
 	)
 	if !cfg.OAuthEnabled() {
 		server.SetAPIKey(cfg.APIKey)
 	}
 	(&tools.Registry{
-		Root: cfg.WorkspaceRoot, MaxFileBytes: cfg.MaxFileBytes, MaxSearchResults: cfg.MaxSearchResults,
+		Root: cfg.WorkspaceRoot, RipgrepPath: ripgrepPath, MaxFileBytes: cfg.MaxFileBytes, MaxSearchResults: cfg.MaxSearchResults,
 		MaxTreeEntries: cfg.MaxTreeEntries, AllowDelete: cfg.AllowDelete, Store: store, Processes: processes, ForegroundYield: cfg.ForegroundYield,
 		Camofox: camofox,
 	}).Register(server)

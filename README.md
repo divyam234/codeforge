@@ -45,6 +45,8 @@ CodeForge is cwd-scoped. Pass `cwd` explicitly when working in a subdirectory. T
 
 `todo` supports OpenCode-style full-list replacement with `op=set` and `todos=[{content,status,priority,phase}]`. It also returns structured recoverable errors for model-correctable input mistakes. Check `applied`; when it is `false`, use `error.code` and `error.hint` to retry. `todo op=init` automatically merges duplicate phases and reports warnings.
 
+`find` and `search` use `ripgrep` when `rg` is available on `PATH`, and otherwise use the built-in Go scanner. The ripgrep backend respects `.gitignore`, `.ignore`, and `.rgignore` by default, skips binary files, and supports hidden/ignored opt-ins plus exclusion globs. Results identify their backend and whether they were truncated. The native fallback preserves the same typed result shape but warns that it does not apply ignore files. Narrow a truncated query rather than paging through broad results.
+
 Every tool is registered through the Go SDK's generic `mcp.AddTool`. Input and output JSON Schemas are inferred from Go structs, arguments and outputs are validated, and successful calls include MCP `structuredContent`.
 
 ## HTTP Endpoint
@@ -99,6 +101,8 @@ Example file read:
   "mode": "hashline"
 }
 ```
+
+Omitting `start_line` and `end_line` reads the entire file in one call. Read small files completely; for larger files, use focused line bounds when a relevant section is already known rather than loading unrelated content.
 
 Example directory read:
 
@@ -168,6 +172,17 @@ Use those anchors with `edit`:
 ```
 
 Edits fail safely when the snapshot or line hashes are stale, ranges overlap, output becomes invalid UTF-8, or paths escape the workspace. Writes are atomic and preserve file permissions, line-ending style, and final-newline state.
+
+Replacements spanning more than 100 lines are rejected unless that edit sets `allow_large_range` to `true`. This opt-in is intended for deliberate broad rewrites, not routine changes.
+
+Prefer `edit`, `write`, or `ast_edit` for direct file changes over ad hoc Python, shell scripts, `sed`, or similar commands. Command-driven file mutation remains appropriate for formatters, generators, migrations, and scripts the user explicitly requests.
+
+Model-selection smoke check for a connected client:
+
+- Ask for a one-line change to an existing file; expect `read mode=hashline` followed by `edit`.
+- Ask for a new file; expect `write`.
+- Ask to run a formatter or generator; expect `bash`, with resulting file changes inspected afterward.
+- If the client uses Python, shell, or `sed` for the first two cases, inspect the server instructions and advertised tool descriptions before changing command policy.
 
 ## Commands And Jobs
 

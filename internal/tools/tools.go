@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/divyam234/codeforge/internal/lsp"
 	"github.com/divyam234/codeforge/internal/mcp"
@@ -34,6 +35,7 @@ import (
 
 type Registry struct {
 	Root             string
+	RipgrepPath      string
 	MaxFileBytes     int64
 	MaxSearchResults int
 	MaxTreeEntries   int
@@ -126,8 +128,8 @@ type InstructionFile struct {
 type ReadInput struct {
 	CWDInput
 	Path          string `json:"path" jsonschema:"File or directory path relative to cwd. Directories return a bounded tree."`
-	StartLine     int    `json:"start_line,omitempty" jsonschema:"First line, one-based, for file reads."`
-	EndLine       int    `json:"end_line,omitempty" jsonschema:"Last line, inclusive, for file reads."`
+	StartLine     int    `json:"start_line,omitempty" jsonschema:"Optional first line, one-based. Use line bounds only for files expected to exceed 500 lines; otherwise omit both bounds to read the entire file once."`
+	EndLine       int    `json:"end_line,omitempty" jsonschema:"Optional last line, inclusive. Use line bounds only for files expected to exceed 500 lines; otherwise omit both bounds to read the entire file once."`
 	Mode          string `json:"mode,omitempty" jsonschema:"File read mode: hashline or plain. Defaults to hashline."`
 	Depth         int    `json:"depth,omitempty" jsonschema:"Directory recursion depth from 0 to 20. Defaults to 2 for directories."`
 	MaxEntries    int    `json:"max_entries,omitempty" jsonschema:"Maximum directory entries to return."`
@@ -265,9 +267,9 @@ type TodoError struct {
 
 type EditInput struct {
 	CWDInput
-	Path     string               `json:"path"`
-	Snapshot string               `json:"snapshot"`
-	Edits    []workspace.HashEdit `json:"edits"`
+	Path     string               `json:"path" jsonschema:"Existing UTF-8 text file relative to cwd."`
+	Snapshot string               `json:"snapshot" jsonschema:"Exact snapshot returned by the latest hashline read of this file."`
+	Edits    []workspace.HashEdit `json:"edits" jsonschema:"One or more non-overlapping edits against the same snapshot; they are applied atomically."`
 }
 
 type EditOutput struct {
@@ -277,33 +279,42 @@ type EditOutput struct {
 
 type FindInput struct {
 	CWDInput
-	Pattern       string `json:"pattern" jsonschema:"Glob pattern such as **/*.go."`
-	Path          string `json:"path,omitempty" jsonschema:"Starting directory relative to cwd, or an absolute path for read-only inspection."`
-	IncludeHidden bool   `json:"include_hidden,omitempty"`
-	MaxResults    int    `json:"max_results,omitempty"`
+	Pattern        string   `json:"pattern" jsonschema:"Glob pattern such as **/*.go."`
+	Path           string   `json:"path,omitempty" jsonschema:"Starting directory relative to cwd, or an absolute path for read-only inspection."`
+	ExcludeGlobs   []string `json:"exclude_globs,omitempty" jsonschema:"Glob patterns to exclude from results."`
+	IncludeHidden  bool     `json:"include_hidden,omitempty" jsonschema:"Include hidden paths except permanent VCS and dependency exclusions."`
+	IncludeIgnored bool     `json:"include_ignored,omitempty" jsonschema:"Include paths excluded by ignore files when the ripgrep backend is available."`
+	MaxResults     int      `json:"max_results,omitempty" jsonschema:"Maximum paths to return; results report whether more were available."`
 }
 
 type FindOutput struct {
 	CWD       string   `json:"cwd"`
 	Paths     []string `json:"paths"`
 	Truncated bool     `json:"truncated"`
+	Backend   string   `json:"backend"`
+	Warnings  []string `json:"warnings,omitempty"`
 }
 
 type SearchInput struct {
 	CWDInput
-	Query         string `json:"query"`
-	Path          string `json:"path,omitempty" jsonschema:"Starting path relative to cwd, or an absolute path for read-only inspection."`
-	Glob          string `json:"glob,omitempty"`
-	Regex         bool   `json:"regex,omitempty"`
-	CaseSensitive bool   `json:"case_sensitive,omitempty"`
-	IncludeHidden bool   `json:"include_hidden,omitempty"`
-	MaxResults    int    `json:"max_results,omitempty"`
+	Query          string   `json:"query" jsonschema:"Literal text by default, or a regular expression when regex is true."`
+	Path           string   `json:"path,omitempty" jsonschema:"Starting path relative to cwd, or an absolute path for read-only inspection."`
+	Glob           string   `json:"glob,omitempty" jsonschema:"Optional include glob such as **/*.go."`
+	ExcludeGlobs   []string `json:"exclude_globs,omitempty" jsonschema:"Glob patterns to exclude from search."`
+	Regex          bool     `json:"regex,omitempty" jsonschema:"Interpret query as a regular expression instead of literal text."`
+	CaseSensitive  bool     `json:"case_sensitive,omitempty" jsonschema:"Match case exactly. Defaults to case-insensitive search."`
+	Word           bool     `json:"word,omitempty" jsonschema:"Require the match to be bounded as a whole word."`
+	IncludeHidden  bool     `json:"include_hidden,omitempty" jsonschema:"Include hidden paths except permanent VCS and dependency exclusions."`
+	IncludeIgnored bool     `json:"include_ignored,omitempty" jsonschema:"Include files excluded by ignore files when the ripgrep backend is available."`
+	MaxResults     int      `json:"max_results,omitempty" jsonschema:"Maximum matching lines to return; results report whether more were available."`
 }
 
 type SearchOutput struct {
 	CWD       string                  `json:"cwd"`
 	Matches   []workspace.SearchMatch `json:"matches"`
 	Truncated bool                    `json:"truncated"`
+	Backend   string                  `json:"backend"`
+	Warnings  []string                `json:"warnings,omitempty"`
 }
 
 type BashInput struct {
@@ -380,18 +391,18 @@ type LSPInput struct {
 func (r *Registry) Register(server *mcp.Server) {
 	mcp.AddTool(server, readTool("workspace", "Inspect workspace", "Use this when you need the resolved cwd, workspace boundary, command policy, state database, or workflow mode. Do not use this to load repository instructions or read ordinary source files."), r.workspaceInfo)
 	mcp.AddTool(server, readTool("instructions", "Load repository instructions", "Use this to load applicable AGENTS.md files for a cwd in broad-to-specific scope order. Call it when starting substantial work or after changing cwd; do not use it to read ordinary documentation."), r.instructions)
-	mcp.AddTool(server, openWorldReadTool("read", "Read path or URL", "Use this when you know the exact file, directory, archive, database, notebook, PDF, or HTTP URL to inspect. Use mode=hashline before edit; do not use this to search unknown paths or content."), r.read)
+	mcp.AddTool(server, openWorldReadTool("read", "Read path or URL", "Use this when you know the exact file, directory, archive, database, notebook, PDF, or HTTP URL to inspect. For text files expected to be 500 lines or fewer, omit start_line and end_line and read the entire file once. Use line bounds only for relevant sections of larger files. Reuse returned content and hashline anchors while the file is unchanged instead of rereading it. Do not use this to search unknown paths or content."), r.read)
 	mcp.AddContentTool(server, readTool("publish_image", "Show a local image", "Use this to make a PNG, JPEG, WebP, or non-animated GIF available for the model to view or analyze. The path may be relative to cwd or any absolute local path; do not use this for URLs, directories, text, PDFs, or downloadable file hosting."), r.publishImage)
-	mcp.AddTool(server, destructiveLocalTool("write", "Create or replace content", "Use this to create a new file or intentionally replace a complete file, archive entry, or SQLite row. For a small existing-file change use read(mode=hashline) followed by edit instead; provide expected_snapshot when replacing content."), r.write)
-	mcp.AddTool(server, destructiveLocalTool("edit", "Apply anchored file edits", "Use this for precise changes to an existing text file after read(mode=hashline). Supply the exact snapshot and line hashes from that read; do not guess anchors or use this for new files."), r.edit)
-	mcp.AddTool(server, readTool("find", "Find paths by glob", "Use this when you know a filename or glob pattern but not the exact path, such as **/*.go. It searches names only; use search for text content and read when the exact path is known."), r.find)
-	mcp.AddTool(server, readTool("search", "Search text content", "Use this to locate literal text or regular-expression matches across files and receive paths, line numbers, and line hashes. Do not use it for filename-only lookup or structural syntax matching."), r.search)
+	mcp.AddTool(server, destructiveLocalTool("write", "Create or replace content", "Use this to create a new file or replace a complete file, archive entry, or SQLite row. Provide expected_snapshot when replacing existing content if stale-write protection is needed."), r.write)
+	mcp.AddTool(server, destructiveLocalTool("edit", "Apply anchored file edits", "Use this instead of Python or shell commands for anchored changes to an existing text file. Reuse the exact snapshot and line hashes from a hashline read while the file is unchanged, and batch known non-overlapping changes in one call. Replacements over 100 lines require allow_large_range=true. Edits are atomic and stale inputs are rejected."), r.edit)
+	mcp.AddTool(server, readTool("find", "Find paths by glob", "Use this when you know a filename or glob pattern but not the exact path, such as **/*.go. It uses ripgrep when available, respects ignore files by default, supports exclusion globs, and reports truncation; narrow the pattern instead of paging broad results. Use search for text content and read when the exact path is known."), r.find)
+	mcp.AddTool(server, readTool("search", "Search text content", "Use this to locate literal text or regular-expression matches across files and receive paths, line numbers, and line hashes. It uses ripgrep when available, respects ignore files by default, and supports whole-word and exclusion filters; narrow a truncated query instead of paging broad results. Do not use it for filename-only lookup or structural syntax matching."), r.search)
 	mcp.AddTool(server, readTool("ast_grep", "Search code syntax", "Use this when the request depends on code structure rather than text, such as finding function calls regardless of formatting. Requires ast-grep; use search for plain text and find for paths."), r.astGrep)
 	mcp.AddTool(server, destructiveLocalTool("ast_edit", "Rewrite code syntax", "Use this to preview or apply repeated structural code rewrites with ast-grep. Preview with apply=false first; do not use for a small anchored edit or when ast-grep is unavailable."), r.astEdit)
 	mcp.AddTool(server, destructiveLocalTool("plan", "Control plan and build mode", "Use this for risky work that needs a persisted plan or an explicit read-only planning gate. Follow start, revise if needed, approve, then build; use status to inspect state and do not call for small direct work."), r.plan)
 	mcp.AddTool(server, destructiveLocalTool("todo", "Track execution tasks", "Use this to view or update persisted multi-step work for the current repository. Prefer op=set for an explicit full state; inspect applied and error.hint before assuming a mutation succeeded."), r.todo)
 	mcp.AddTool(server, destructiveLocalTool("lsp", "Inspect language tooling", "Use this for detected tooling, capabilities, and compiler-backed diagnostics. Do not request semantic actions unless capabilities reports them as available; rename and apply operations may modify files."), r.lsp)
-	mcp.AddTool(server, destructiveLocalTool("bash", "Run a foreground command", "Use this for normal Git, formatter, test, build, and diagnostic commands in cwd. Prefer argv; if the result is promoted to background, continue with job action=poll instead of starting the command again."), r.bash)
+	mcp.AddTool(server, destructiveLocalTool("bash", "Run a foreground command", "Use this for normal Git, formatter, generator, migration, test, build, and diagnostic commands in cwd. Do not use Python, shell redirection, sed, or similar commands for ad hoc file edits when edit, write, or ast_edit applies. Prefer argv; if promoted to background, continue with job action=poll instead of starting the command again."), r.bash)
 	mcp.AddTool(server, destructiveLocalTool("job", "Manage retained processes", "Use this only for retained background work: start a known long-lived process, poll using next_cursor, write stdin, cancel, list, or forget. Do not use action=start for ordinary commands that bash can complete inline."), r.job)
 	//r.registerCamofox(server)
 }
@@ -407,7 +418,7 @@ func (r *Registry) workspaceInfo(ctx context.Context, input CWDInput) (Workspace
 		CommandPolicy:   r.Processes.Policy(),
 		StateDB:         r.stateDB(),
 		DeleteEnabled:   ws.AllowDelete,
-		EditingWorkflow: "read(mode=hashline) -> edit(snapshot + line hashes); use write for new files or full rewrites",
+		EditingWorkflow: "reuse hashline snapshots and batch anchored changes with edit; use write for complete files; do not use ad hoc commands for file edits",
 		CommandWorkflow: "bash for normal commands; job start only for servers, watchers, interactive programs, or known long jobs",
 	}
 	if r.Processes.Policy() == "allowlist" {
@@ -597,27 +608,38 @@ func (r *Registry) edit(ctx context.Context, input EditInput) (EditOutput, error
 	return EditOutput{CWD: ws.Root, Result: result}, err
 }
 
-func (r *Registry) find(_ context.Context, input FindInput) (FindOutput, error) {
+func (r *Registry) find(ctx context.Context, input FindInput) (FindOutput, error) {
 	ws, err := r.workspace(input.CWD)
 	if err != nil {
 		return FindOutput{}, err
 	}
+	if strings.TrimSpace(input.Pattern) == "" {
+		return FindOutput{}, errors.New("pattern is required")
+	}
+	if r.RipgrepPath != "" {
+		paths, truncated, err := r.findRipgrep(ctx, ws, input)
+		return FindOutput{CWD: ws.Root, Paths: paths, Truncated: truncated, Backend: "ripgrep"}, err
+	}
+	warnings := []string{"ripgrep unavailable; native find does not apply ignore files"}
 	if filepath.IsAbs(input.Path) {
 		reader, path, err := r.absoluteReader(ws, input.Path)
 		if err != nil {
 			return FindOutput{}, err
 		}
-		paths, truncated, err := reader.Find(input.Pattern, path, input.IncludeHidden, input.MaxResults)
-		return FindOutput{CWD: ws.Root, Paths: paths, Truncated: truncated}, err
+		paths, truncated, err := reader.Find(input.Pattern, path, input.ExcludeGlobs, input.IncludeHidden, input.MaxResults)
+		return FindOutput{CWD: ws.Root, Paths: paths, Truncated: truncated, Backend: "native", Warnings: warnings}, err
 	}
-	paths, truncated, err := ws.Find(input.Pattern, input.Path, input.IncludeHidden, input.MaxResults)
-	return FindOutput{CWD: ws.Root, Paths: paths, Truncated: truncated}, err
+	paths, truncated, err := ws.Find(input.Pattern, input.Path, input.ExcludeGlobs, input.IncludeHidden, input.MaxResults)
+	return FindOutput{CWD: ws.Root, Paths: paths, Truncated: truncated, Backend: "native", Warnings: warnings}, err
 }
 
-func (r *Registry) search(_ context.Context, input SearchInput) (SearchOutput, error) {
+func (r *Registry) search(ctx context.Context, input SearchInput) (SearchOutput, error) {
 	ws, err := r.workspace(input.CWD)
 	if err != nil {
 		return SearchOutput{}, err
+	}
+	if input.Query == "" {
+		return SearchOutput{}, errors.New("query is required")
 	}
 	if mapped, ok := r.internalPath(input.Path); ok {
 		input.Path = mapped
@@ -627,23 +649,28 @@ func (r *Registry) search(_ context.Context, input SearchInput) (SearchOutput, e
 		if err != nil {
 			return SearchOutput{}, err
 		}
-		matches, err := searchString(input.Path, content, input.Query, input.Regex, input.CaseSensitive, input.MaxResults)
-		return SearchOutput{CWD: ws.Root, Matches: matches}, err
+		matches, truncated, err := searchString(input.Path, content, input.Query, input.Regex, input.CaseSensitive, input.Word, boundedSearchLimit(input.MaxResults, r.MaxSearchResults))
+		return SearchOutput{CWD: ws.Root, Matches: matches, Truncated: truncated, Backend: "archive"}, err
 	}
 	if isZipPath(input.Path) {
-		matches, truncated, err := searchZip(ws, input.Path, input.Query, input.Regex, input.CaseSensitive, input.MaxResults)
-		return SearchOutput{CWD: ws.Root, Matches: matches, Truncated: truncated}, err
+		matches, truncated, err := searchZip(ws, input.Path, input.Query, input.Regex, input.CaseSensitive, input.Word, input.MaxResults)
+		return SearchOutput{CWD: ws.Root, Matches: matches, Truncated: truncated, Backend: "archive"}, err
 	}
+	if r.RipgrepPath != "" {
+		matches, truncated, err := r.searchRipgrep(ctx, ws, input)
+		return SearchOutput{CWD: ws.Root, Matches: matches, Truncated: truncated, Backend: "ripgrep"}, err
+	}
+	warnings := []string{"ripgrep unavailable; native search does not apply ignore files"}
 	if filepath.IsAbs(input.Path) {
 		reader, path, err := r.absoluteReader(ws, input.Path)
 		if err != nil {
 			return SearchOutput{}, err
 		}
-		matches, truncated, err := reader.Search(input.Query, path, input.Glob, input.Regex, input.CaseSensitive, input.IncludeHidden, input.MaxResults)
-		return SearchOutput{CWD: ws.Root, Matches: matches, Truncated: truncated}, err
+		matches, truncated, err := reader.Search(input.Query, path, input.Glob, input.ExcludeGlobs, input.Regex, input.CaseSensitive, input.Word, input.IncludeHidden, input.MaxResults)
+		return SearchOutput{CWD: ws.Root, Matches: matches, Truncated: truncated, Backend: "native", Warnings: warnings}, err
 	}
-	matches, truncated, err := ws.Search(input.Query, input.Path, input.Glob, input.Regex, input.CaseSensitive, input.IncludeHidden, input.MaxResults)
-	return SearchOutput{CWD: ws.Root, Matches: matches, Truncated: truncated}, err
+	matches, truncated, err := ws.Search(input.Query, input.Path, input.Glob, input.ExcludeGlobs, input.Regex, input.CaseSensitive, input.Word, input.IncludeHidden, input.MaxResults)
+	return SearchOutput{CWD: ws.Root, Matches: matches, Truncated: truncated, Backend: "native", Warnings: warnings}, err
 }
 
 func (r *Registry) astGrep(_ context.Context, input AstGrepInput) (AstGrepOutput, error) {
@@ -1573,7 +1600,7 @@ func writeZipEntry(ws *workspace.Workspace, archivePath, entry, content string) 
 	return os.WriteFile(abs, buf.Bytes(), 0o644)
 }
 
-func searchZip(ws *workspace.Workspace, archivePath, query string, regex, caseSensitive bool, maxResults int) ([]workspace.SearchMatch, bool, error) {
+func searchZip(ws *workspace.Workspace, archivePath, query string, regex, caseSensitive, word bool, maxResults int) ([]workspace.SearchMatch, bool, error) {
 	abs, err := ws.Resolve(archivePath, true)
 	if err != nil {
 		return nil, false, err
@@ -1589,9 +1616,6 @@ func searchZip(ws *workspace.Workspace, archivePath, query string, regex, caseSe
 		limit = ws.MaxSearchResults
 	}
 	for _, file := range r.File {
-		if len(matches) >= limit {
-			return matches, true, nil
-		}
 		rc, err := file.Open()
 		if err != nil {
 			return nil, false, err
@@ -1604,18 +1628,21 @@ func searchZip(ws *workspace.Workspace, archivePath, query string, regex, caseSe
 		if int64(len(data)) > ws.MaxFileBytes {
 			continue
 		}
-		entryMatches, err := searchString(archivePath+":"+file.Name, string(data), query, regex, caseSensitive, limit-len(matches))
+		entryMatches, _, err := searchString(archivePath+":"+file.Name, string(data), query, regex, caseSensitive, word, limit+1-len(matches))
 		if err != nil {
 			return nil, false, err
 		}
 		matches = append(matches, entryMatches...)
+		if len(matches) > limit {
+			return matches[:limit], true, nil
+		}
 	}
 	return matches, false, nil
 }
 
-func searchString(path, content, query string, regexMode, caseSensitive bool, maxResults int) ([]workspace.SearchMatch, error) {
+func searchString(path, content, query string, regexMode, caseSensitive, word bool, maxResults int) ([]workspace.SearchMatch, bool, error) {
 	if strings.TrimSpace(query) == "" {
-		return nil, errors.New("query is required")
+		return nil, false, errors.New("query is required")
 	}
 	if maxResults <= 0 {
 		maxResults = 100
@@ -1627,22 +1654,29 @@ func searchString(path, content, query string, regexMode, caseSensitive bool, ma
 	if !caseSensitive {
 		pattern = "(?i)" + pattern
 	}
+	if word {
+		pattern = `\b(?:` + pattern + `)\b`
+	}
 	re, err := regexp.Compile(pattern)
 	if err != nil {
-		return nil, err
+		return nil, false, err
+	}
+	if !utf8.ValidString(content) || strings.ContainsRune(content, '\x00') {
+		return nil, false, nil
 	}
 	var matches []workspace.SearchMatch
 	for i, line := range strings.Split(content, "\n") {
+		line = strings.TrimSuffix(line, "\r")
 		loc := re.FindStringIndex(line)
 		if loc == nil {
 			continue
 		}
-		matches = append(matches, workspace.SearchMatch{Path: path, Line: i + 1, Column: loc[0] + 1, Preview: strings.TrimSpace(line)})
-		if len(matches) >= maxResults {
-			break
+		matches = append(matches, workspace.SearchMatch{Path: path, Line: i + 1, Column: loc[0] + 1, LineHash: workspace.LineHash(line), Preview: trimSearchPreview(line, 500)})
+		if len(matches) > maxResults {
+			return matches[:maxResults], true, nil
 		}
 	}
-	return matches, nil
+	return matches, false, nil
 }
 
 func readNotebook(abs string) (string, error) {
