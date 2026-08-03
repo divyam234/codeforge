@@ -29,8 +29,6 @@ type Config struct {
 	HTTPAddress           string
 	APIKey                string
 	PublicURL             string
-	OAuthRedirectURI      string
-	OAuthClientID         string
 	CamofoxURL            string
 	CamofoxAPIKey         string
 	CamofoxUserID         string
@@ -84,11 +82,7 @@ func Load() (Config, error) {
 	}
 
 	publicURL := strings.TrimRight(strings.TrimSpace(os.Getenv("CODEFORGE_PUBLIC_URL")), "/")
-	oauthRedirectURI := strings.TrimSpace(os.Getenv("CODEFORGE_OAUTH_REDIRECT_URI"))
 	apiKey := strings.TrimSpace(os.Getenv("CODEFORGE_API_KEY"))
-	if (publicURL == "") != (oauthRedirectURI == "") {
-		return Config{}, errors.New("CODEFORGE_PUBLIC_URL and CODEFORGE_OAUTH_REDIRECT_URI must be configured together")
-	}
 	if publicURL != "" && apiKey == "" {
 		return Config{}, errors.New("CODEFORGE_API_KEY is required as the OAuth login password")
 	}
@@ -110,8 +104,6 @@ func Load() (Config, error) {
 		HTTPAddress:           env("CODEFORGE_HTTP_ADDRESS", ":8080"),
 		APIKey:                apiKey,
 		PublicURL:             publicURL,
-		OAuthRedirectURI:      oauthRedirectURI,
-		OAuthClientID:         env("CODEFORGE_OAUTH_CLIENT_ID", "codeforge-chatgpt"),
 		CamofoxURL:            env("CODEFORGE_CAMOFOX_URL", "http://localhost:9377"),
 		CamofoxAPIKey:         strings.TrimSpace(os.Getenv("CODEFORGE_CAMOFOX_API_KEY")),
 		CamofoxUserID:         env("CODEFORGE_CAMOFOX_USER_ID", "codeforge"),
@@ -121,7 +113,7 @@ func Load() (Config, error) {
 }
 
 func (c Config) OAuthEnabled() bool {
-	return c.PublicURL != "" && c.OAuthRedirectURI != ""
+	return c.PublicURL != ""
 }
 
 func defaultShell() string {

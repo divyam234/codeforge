@@ -8,11 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	gooauth "github.com/go-oauth2/oauth2/v4"
@@ -28,26 +30,42 @@ import (
 const (
 	requiredScope      = "codeforge:tools"
 	offlineAccessScope = "offline_access"
+	maxMetadataBytes   = 64 << 10
 )
 
 type Config struct {
-	PublicURL   string
-	RedirectURI string
-	ClientID    string
-	Password    string
-	StateDir    string
-	Logger      *slog.Logger
+	PublicURL      string
+	Password       string
+	StateDir       string
+	Logger         *slog.Logger
+	MetadataClient *http.Client
+}
+
+type clientMetadata struct {
+	ClientID                string          `json:"client_id"`
+	ClientName              string          `json:"client_name"`
+	RedirectURIs            []string        `json:"redirect_uris"`
+	GrantTypes              []string        `json:"grant_types"`
+	ResponseTypes           []string        `json:"response_types"`
+	TokenEndpointAuthMethod json.RawMessage `json:"token_endpoint_auth_method"`
+}
+
+type cachedClient struct {
+	metadata clientMetadata
+	expires  time.Time
 }
 
 type Server struct {
 	publicURL           string
 	resourceURL         string
-	redirectURI         string
-	clientID            string
 	password            string
 	resourceMetadataURL string
 	oauth               *gooauthserver.Server
 	manager             *manage.Manager
+	clients             *store.ClientStore
+	metadataClient      *http.Client
+	cacheMu             sync.Mutex
+	clientCache         map[string]cachedClient
 	logger              *slog.Logger
 }
 
@@ -60,15 +78,6 @@ func New(cfg Config) (*Server, error) {
 	if err != nil || parsedPublicURL.Host == "" || (parsedPublicURL.Scheme != "https" && parsedPublicURL.Hostname() != "localhost" && parsedPublicURL.Hostname() != "127.0.0.1") {
 		return nil, errors.New("OAuth public URL must be an absolute HTTPS URL (HTTP is allowed only for localhost)")
 	}
-	redirectURI := strings.TrimSpace(cfg.RedirectURI)
-	parsedRedirect, err := url.Parse(redirectURI)
-	if err != nil || parsedRedirect.Host == "" || (parsedRedirect.Scheme != "https" && parsedRedirect.Hostname() != "localhost" && parsedRedirect.Hostname() != "127.0.0.1") {
-		return nil, errors.New("OAuth redirect URI must be an absolute HTTPS URL (HTTP is allowed only for localhost)")
-	}
-	clientID := strings.TrimSpace(cfg.ClientID)
-	if clientID == "" {
-		clientID = "codeforge-chatgpt"
-	}
 	if strings.TrimSpace(cfg.Password) == "" {
 		return nil, errors.New("CODEFORGE_API_KEY is required as the OAuth login password")
 	}
@@ -79,8 +88,23 @@ func New(cfg Config) (*Server, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	metadataClient := cfg.MetadataClient
+	if metadataClient == nil {
+		metadataClient = &http.Client{
+			Timeout: 5 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return errors.New("CIMD redirects are not allowed")
+			},
+		}
+	}
 
 	manager := manage.NewDefaultManager()
+	manager.SetValidateURIHandler(func(registered, requested string) error {
+		if registered != requested {
+			return gooautherrors.ErrInvalidRedirectURI
+		}
+		return nil
+	})
 	manager.SetAuthorizeCodeTokenCfg(&manage.Config{
 		AccessTokenExp:    time.Hour,
 		RefreshTokenExp:   30 * 24 * time.Hour,
@@ -100,9 +124,6 @@ func New(cfg Config) (*Server, error) {
 	}
 	manager.MapTokenStorage(tokenStore)
 	clients := store.NewClientStore()
-	if err := clients.Set(clientID, &models.Client{ID: clientID, Domain: redirectURI, Public: true}); err != nil {
-		return nil, fmt.Errorf("configure OAuth client: %w", err)
-	}
 	manager.MapClientStorage(clients)
 	resourceURL := publicURL + "/mcp"
 	manager.SetExtractExtensionHandler(func(request *gooauth.TokenGenerateRequest, token gooauth.ExtendableTokenInfo) {
@@ -145,12 +166,13 @@ func New(cfg Config) (*Server, error) {
 	return &Server{
 		publicURL:           publicURL,
 		resourceURL:         resourceURL,
-		redirectURI:         redirectURI,
-		clientID:            clientID,
 		password:            cfg.Password,
 		resourceMetadataURL: publicURL + "/.well-known/oauth-protected-resource/mcp",
 		oauth:               oauthServer,
 		manager:             manager,
+		clients:             clients,
+		metadataClient:      metadataClient,
+		clientCache:         make(map[string]cachedClient),
 		logger:              logger,
 	}, nil
 }
@@ -191,6 +213,7 @@ func (s *Server) handleAuthorizationMetadata(w http.ResponseWriter, r *http.Requ
 		"grant_types_supported":                 []string{"authorization_code", "refresh_token"},
 		"code_challenge_methods_supported":      []string{"S256"},
 		"token_endpoint_auth_methods_supported": []string{"none"},
+		"client_id_metadata_document_supported": true,
 		"scopes_supported":                      []string{requiredScope, offlineAccessScope},
 	})
 }
@@ -205,7 +228,7 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid authorization request", http.StatusBadRequest)
 		return
 	}
-	if err := s.validateAuthorizationRequest(r.Form); err != nil {
+	if err := s.validateAuthorizationRequest(r.Context(), r.Form); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -244,6 +267,23 @@ func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_target", "error_description": "resource must identify the CodeForge MCP endpoint"})
 		return
 	}
+	metadata, err := s.resolveClient(r.Context(), r.FormValue("client_id"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_client", "error_description": err.Error()})
+		return
+	}
+	registeredRedirect := metadata.RedirectURIs[0]
+	if requestedRedirect := r.FormValue("redirect_uri"); requestedRedirect != "" {
+		if !contains(metadata.RedirectURIs, requestedRedirect) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant", "error_description": "redirect_uri is not registered in the client metadata document"})
+			return
+		}
+		registeredRedirect = requestedRedirect
+	}
+	if err := s.clients.Set(r.FormValue("client_id"), &models.Client{ID: r.FormValue("client_id"), Domain: registeredRedirect, Public: true}); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_client"})
+		return
+	}
 	if err := s.oauth.HandleTokenRequest(w, r); err != nil {
 		s.logger.WarnContext(r.Context(), "OAuth token request failed", "error", err)
 	}
@@ -269,12 +309,16 @@ func (s *Server) verifyToken(ctx context.Context, raw string, _ *http.Request) (
 	}, nil
 }
 
-func (s *Server) validateAuthorizationRequest(form url.Values) error {
-	if form.Get("client_id") != s.clientID {
-		return errors.New("invalid OAuth client_id")
+func (s *Server) validateAuthorizationRequest(ctx context.Context, form url.Values) error {
+	metadata, err := s.resolveClient(ctx, form.Get("client_id"))
+	if err != nil {
+		return err
 	}
-	if form.Get("redirect_uri") != s.redirectURI {
-		return errors.New("invalid OAuth redirect_uri")
+	if !contains(metadata.RedirectURIs, form.Get("redirect_uri")) {
+		return errors.New("redirect_uri is not registered in the client metadata document")
+	}
+	if err := s.clients.Set(form.Get("client_id"), &models.Client{ID: form.Get("client_id"), Domain: form.Get("redirect_uri"), Public: true}); err != nil {
+		return errors.New("could not register OAuth client")
 	}
 	if form.Get("response_type") != "code" {
 		return errors.New("response_type must be code")
@@ -292,6 +336,96 @@ func (s *Server) validateAuthorizationRequest(form url.Values) error {
 		return errors.New("scope must include codeforge:tools and may include offline_access")
 	}
 	return nil
+}
+
+func (s *Server) resolveClient(ctx context.Context, clientID string) (clientMetadata, error) {
+	parsed, err := url.Parse(clientID)
+	if err != nil || parsed.Scheme != "https" || parsed.Hostname() != "chatgpt.com" || parsed.Port() != "" || parsed.Path == "" || parsed.Path == "/" || parsed.RawQuery != "" || parsed.Fragment != "" || parsed.User != nil {
+		return clientMetadata{}, errors.New("client_id must be a valid https://chatgpt.com metadata document URL")
+	}
+
+	s.cacheMu.Lock()
+	if cached, ok := s.clientCache[clientID]; ok && time.Now().Before(cached.expires) {
+		s.cacheMu.Unlock()
+		return cached.metadata, nil
+	}
+	s.cacheMu.Unlock()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, clientID, nil)
+	if err != nil {
+		return clientMetadata{}, errors.New("invalid client metadata request")
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := s.metadataClient.Do(req)
+	if err != nil {
+		return clientMetadata{}, errors.New("could not fetch client metadata document")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return clientMetadata{}, errors.New("client metadata document returned a non-200 response")
+	}
+	contentType := strings.ToLower(resp.Header.Get("Content-Type"))
+	if !strings.Contains(contentType, "application/json") && !strings.Contains(contentType, "+json") {
+		return clientMetadata{}, errors.New("client metadata document must be JSON")
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxMetadataBytes+1))
+	if err != nil || len(body) > maxMetadataBytes {
+		return clientMetadata{}, errors.New("client metadata document is too large or unreadable")
+	}
+	var metadata clientMetadata
+	if err := json.Unmarshal(body, &metadata); err != nil {
+		return clientMetadata{}, errors.New("client metadata document contains invalid JSON")
+	}
+	if err := validateClientMetadata(clientID, metadata); err != nil {
+		return clientMetadata{}, err
+	}
+	if err := s.clients.Set(clientID, &models.Client{ID: clientID, Domain: metadata.RedirectURIs[0], Public: true}); err != nil {
+		return clientMetadata{}, errors.New("could not register OAuth client")
+	}
+
+	s.cacheMu.Lock()
+	if len(s.clientCache) >= 64 {
+		clear(s.clientCache)
+	}
+	s.clientCache[clientID] = cachedClient{metadata: metadata, expires: time.Now().Add(5 * time.Minute)}
+	s.cacheMu.Unlock()
+	return metadata, nil
+}
+
+func validateClientMetadata(clientID string, metadata clientMetadata) error {
+	if metadata.ClientID != clientID || strings.TrimSpace(metadata.ClientName) == "" || len(metadata.RedirectURIs) == 0 {
+		return errors.New("client metadata document is missing required fields or has a mismatched client_id")
+	}
+	if !contains(metadata.GrantTypes, "authorization_code") || !contains(metadata.ResponseTypes, "code") {
+		return errors.New("client metadata document does not support the authorization code flow")
+	}
+	var authMethods []string
+	if err := json.Unmarshal(metadata.TokenEndpointAuthMethod, &authMethods); err != nil {
+		var method string
+		if err := json.Unmarshal(metadata.TokenEndpointAuthMethod, &method); err != nil {
+			return errors.New("client metadata document has an invalid token endpoint authentication method")
+		}
+		authMethods = []string{method}
+	}
+	if !contains(authMethods, "none") {
+		return errors.New("client metadata document must support public token exchange")
+	}
+	for _, redirectURI := range metadata.RedirectURIs {
+		parsed, err := url.Parse(redirectURI)
+		if err != nil || parsed.Scheme != "https" || parsed.Hostname() != "chatgpt.com" || parsed.Port() != "" || parsed.Path == "" || parsed.Fragment != "" || parsed.User != nil {
+			return errors.New("client metadata document contains an invalid redirect URI")
+		}
+	}
+	return nil
+}
+
+func contains(values []string, target string) bool {
+	for _, value := range values {
+		if value == target {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) renderLogin(w http.ResponseWriter, form url.Values, message string) {

@@ -10,21 +10,49 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
 const (
 	testPublicURL = "https://codeforge.test"
 	testRedirect  = "https://chatgpt.com/connector/oauth/test-callback"
-	testClientID  = "codeforge-test"
+	testClientID  = "https://chatgpt.com/oauth/test/client.json"
 )
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return fn(req)
+}
+
+func metadataClient(t *testing.T, document string, requests *atomic.Int32) *http.Client {
+	t.Helper()
+	return &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.String() != testClientID {
+			t.Fatalf("unexpected metadata URL: %s", req.URL)
+		}
+		if requests != nil {
+			requests.Add(1)
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(document)),
+			Request:    req,
+		}, nil
+	})}
+}
+
+func validMetadata() string {
+	return `{"client_id":"` + testClientID + `","client_name":"ChatGPT","redirect_uris":["` + testRedirect + `"],"grant_types":["authorization_code","refresh_token"],"response_types":["code"],"token_endpoint_auth_method":["none","private_key_jwt"]}`
+}
 
 func testOAuthServer(t *testing.T) *Server {
 	t.Helper()
 	server, err := New(Config{
-		PublicURL: testPublicURL, RedirectURI: testRedirect, ClientID: testClientID,
-		Password: "correct horse battery staple", StateDir: t.TempDir(),
-		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		PublicURL: testPublicURL, Password: "correct horse battery staple", StateDir: t.TempDir(),
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), MetadataClient: metadataClient(t, validMetadata(), nil),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -55,7 +83,7 @@ func TestOAuthDiscoveryAndBearerChallenge(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/.well-known/oauth-authorization-server", nil)
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"code_challenge_methods_supported":["S256"]`) || !strings.Contains(rec.Body.String(), `"token_endpoint_auth_methods_supported":["none"]`) {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"code_challenge_methods_supported":["S256"]`) || !strings.Contains(rec.Body.String(), `"token_endpoint_auth_methods_supported":["none"]`) || !strings.Contains(rec.Body.String(), `"client_id_metadata_document_supported":true`) {
 		t.Fatalf("unexpected authorization metadata: status=%d body=%s", rec.Code, rec.Body.String())
 	}
 
@@ -68,6 +96,47 @@ func TestOAuthDiscoveryAndBearerChallenge(t *testing.T) {
 	challenge := rec.Header().Get("WWW-Authenticate")
 	if !strings.Contains(challenge, `resource_metadata="`+testPublicURL+`/.well-known/oauth-protected-resource/mcp"`) || !strings.Contains(challenge, requiredScope) {
 		t.Fatalf("unexpected challenge: %q", challenge)
+	}
+}
+
+func TestCIMDRejectsUntrustedClientsAndRedirectsAndCachesMetadata(t *testing.T) {
+	var requests atomic.Int32
+	server, err := New(Config{
+		PublicURL: testPublicURL, Password: "password", StateDir: t.TempDir(),
+		MetadataClient: metadataClient(t, validMetadata(), &requests),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	form := url.Values{"client_id": {testClientID}, "redirect_uri": {testRedirect}}
+	if _, err := server.resolveClient(t.Context(), "https://example.com/client.json"); err == nil {
+		t.Fatal("accepted a CIMD document outside chatgpt.com")
+	}
+	if err := server.validateAuthorizationRequest(t.Context(), form); err == nil || !strings.Contains(err.Error(), "response_type") {
+		t.Fatalf("expected validation to continue after CIMD resolution, got %v", err)
+	}
+	if err := server.validateAuthorizationRequest(t.Context(), form); err == nil || !strings.Contains(err.Error(), "response_type") {
+		t.Fatalf("expected cached validation, got %v", err)
+	}
+	if requests.Load() != 1 {
+		t.Fatalf("metadata requests = %d, want 1", requests.Load())
+	}
+	form.Set("redirect_uri", "https://chatgpt.com/connector/oauth/attacker")
+	if err := server.validateAuthorizationRequest(t.Context(), form); err == nil || !strings.Contains(err.Error(), "not registered") {
+		t.Fatalf("accepted unregistered redirect URI: %v", err)
+	}
+}
+
+func TestCIMDRejectsMismatchedMetadata(t *testing.T) {
+	server, err := New(Config{
+		PublicURL: testPublicURL, Password: "password", StateDir: t.TempDir(),
+		MetadataClient: metadataClient(t, strings.Replace(validMetadata(), testClientID, "https://chatgpt.com/oauth/other/client.json", 1), nil),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := server.resolveClient(t.Context(), testClientID); err == nil || !strings.Contains(err.Error(), "mismatched") {
+		t.Fatalf("accepted mismatched client metadata: %v", err)
 	}
 }
 

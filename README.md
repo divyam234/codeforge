@@ -68,11 +68,9 @@ Configure:
 ```bash
 export CODEFORGE_API_KEY='a-long-random-login-password'
 export CODEFORGE_PUBLIC_URL='https://codeforge.example.com'
-export CODEFORGE_OAUTH_REDIRECT_URI='https://chatgpt.com/connector/oauth/<callback-id>'
-export CODEFORGE_OAUTH_CLIENT_ID='codeforge-chatgpt' # optional default
 ```
 
-In ChatGPT Developer mode, create an OAuth MCP app using `${CODEFORGE_PUBLIC_URL}/mcp`, the configured client ID, and no client secret. ChatGPT shows its exact callback URI while configuring the app; copy that value into `CODEFORGE_OAUTH_REDIRECT_URI`. On first authorization, CodeForge displays a browser login page where you enter `CODEFORGE_API_KEY`. The API key is not sent to ChatGPT.
+In ChatGPT Developer mode, create an OAuth MCP app using `${CODEFORGE_PUBLIC_URL}/mcp`. CodeForge supports Client ID Metadata Documents (CIMD), so it discovers and validates ChatGPT's client ID and callback URI automatically. On first authorization, CodeForge displays a browser login page where you enter `CODEFORGE_API_KEY`. The API key is not sent to ChatGPT.
 
 OAuth mode requires an externally reachable HTTPS URL. When enabled, direct API-key bearer access is disabled so it cannot bypass OAuth. The OAuth discovery endpoints and login/token endpoints remain public; MCP calls require an audience-bound `codeforge:tools` access token.
 
@@ -273,8 +271,6 @@ CODEFORGE_FOREGROUND_YIELD_MS
 CODEFORGE_HTTP_ADDRESS
 CODEFORGE_API_KEY
 CODEFORGE_PUBLIC_URL
-CODEFORGE_OAUTH_REDIRECT_URI
-CODEFORGE_OAUTH_CLIENT_ID
 CODEFORGE_CAMOFOX_URL
 CODEFORGE_CAMOFOX_API_KEY
 CODEFORGE_CAMOFOX_USER_ID

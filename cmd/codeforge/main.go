@@ -89,8 +89,7 @@ func run() int {
 	authMode := "none"
 	if cfg.OAuthEnabled() {
 		oauthServer, err := codeforgeoauth.New(codeforgeoauth.Config{
-			PublicURL: cfg.PublicURL, RedirectURI: cfg.OAuthRedirectURI, ClientID: cfg.OAuthClientID,
-			Password: cfg.APIKey, StateDir: cfg.StateDir, Logger: logger,
+			PublicURL: cfg.PublicURL, Password: cfg.APIKey, StateDir: cfg.StateDir, Logger: logger,
 		})
 		if err != nil {
 			logger.Error("OAuth configuration error", "error", err)
