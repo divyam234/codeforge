@@ -42,12 +42,13 @@ type Config struct {
 }
 
 type clientMetadata struct {
-	ClientID                string          `json:"client_id"`
-	ClientName              string          `json:"client_name"`
-	RedirectURIs            []string        `json:"redirect_uris"`
-	GrantTypes              []string        `json:"grant_types"`
-	ResponseTypes           []string        `json:"response_types"`
-	TokenEndpointAuthMethod json.RawMessage `json:"token_endpoint_auth_method"`
+	ClientID                 string          `json:"client_id"`
+	ClientName               string          `json:"client_name"`
+	RedirectURIs             []string        `json:"redirect_uris"`
+	GrantTypes               []string        `json:"grant_types"`
+	ResponseTypes            []string        `json:"response_types"`
+	TokenEndpointAuthMethod  json.RawMessage `json:"token_endpoint_auth_method"`
+	TokenEndpointAuthMethods []string        `json:"token_endpoint_auth_methods_supported"`
 }
 
 type cachedClient struct {
@@ -399,13 +400,17 @@ func validateClientMetadata(clientID string, metadata clientMetadata) error {
 	if !contains(metadata.GrantTypes, "authorization_code") || !contains(metadata.ResponseTypes, "code") {
 		return errors.New("client metadata document does not support the authorization code flow")
 	}
-	var authMethods []string
-	if err := json.Unmarshal(metadata.TokenEndpointAuthMethod, &authMethods); err != nil {
-		var method string
-		if err := json.Unmarshal(metadata.TokenEndpointAuthMethod, &method); err != nil {
-			return errors.New("client metadata document has an invalid token endpoint authentication method")
+	authMethods := metadata.TokenEndpointAuthMethods
+	if len(metadata.TokenEndpointAuthMethod) > 0 {
+		var methods []string
+		if err := json.Unmarshal(metadata.TokenEndpointAuthMethod, &methods); err != nil {
+			var method string
+			if err := json.Unmarshal(metadata.TokenEndpointAuthMethod, &method); err != nil {
+				return errors.New("client metadata document has an invalid token endpoint authentication method")
+			}
+			methods = []string{method}
 		}
-		authMethods = []string{method}
+		authMethods = append(authMethods, methods...)
 	}
 	if !contains(authMethods, "none") {
 		return errors.New("client metadata document must support public token exchange")

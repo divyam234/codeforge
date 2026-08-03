@@ -45,7 +45,7 @@ func metadataClient(t *testing.T, document string, requests *atomic.Int32) *http
 }
 
 func validMetadata() string {
-	return `{"client_id":"` + testClientID + `","client_name":"ChatGPT","redirect_uris":["` + testRedirect + `"],"grant_types":["authorization_code","refresh_token"],"response_types":["code"],"token_endpoint_auth_method":["none","private_key_jwt"]}`
+	return `{"client_id":"` + testClientID + `","client_name":"ChatGPT","redirect_uris":["` + testRedirect + `"],"grant_types":["authorization_code","refresh_token"],"response_types":["code"],"token_endpoint_auth_methods_supported":["none","private_key_jwt"]}`
 }
 
 func testOAuthServer(t *testing.T) *Server {
@@ -137,6 +137,20 @@ func TestCIMDRejectsMismatchedMetadata(t *testing.T) {
 	}
 	if _, err := server.resolveClient(t.Context(), testClientID); err == nil || !strings.Contains(err.Error(), "mismatched") {
 		t.Fatalf("accepted mismatched client metadata: %v", err)
+	}
+}
+
+func TestCIMDAcceptsSingularTokenEndpointAuthMethod(t *testing.T) {
+	document := strings.Replace(validMetadata(), `"token_endpoint_auth_methods_supported":["none","private_key_jwt"]`, `"token_endpoint_auth_method":"none"`, 1)
+	server, err := New(Config{
+		PublicURL: testPublicURL, Password: "password", StateDir: t.TempDir(),
+		MetadataClient: metadataClient(t, document, nil),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := server.resolveClient(t.Context(), testClientID); err != nil {
+		t.Fatalf("rejected singular token endpoint authentication method: %v", err)
 	}
 }
 
