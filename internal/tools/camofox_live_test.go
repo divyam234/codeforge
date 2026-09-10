@@ -2,7 +2,6 @@ package tools
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -152,7 +151,7 @@ func TestCamofoxLiveIntegration(t *testing.T) {
 	}
 }
 
-func TestCamofoxLiveVirtualIntegration(t *testing.T) {
+func TestCamofoxLiveGroupedToolIntegration(t *testing.T) {
 	rawURL := strings.TrimSpace(os.Getenv("CODEFORGE_CAMOFOX_LIVE_URL"))
 	if rawURL == "" {
 		t.Skip("set CODEFORGE_CAMOFOX_LIVE_URL to run the live CamoFox integration test")
@@ -172,71 +171,40 @@ func TestCamofoxLiveVirtualIntegration(t *testing.T) {
 	registry.Camofox = client
 	session := connectRegistry(t, registry)
 
-	catalog := call(t, session, "read", map[string]any{"path": "cf://"}).StructuredContent.(map[string]any)
-	foundBrowser := false
-	for _, raw := range catalog["capabilities"].([]any) {
-		item := raw.(map[string]any)
-		if item["name"] == "browser_snapshot" {
-			foundBrowser = true
-			break
-		}
-	}
-	if !foundBrowser {
-		t.Fatalf("browser capabilities missing from catalog: %#v", catalog)
-	}
-
-	status := call(t, session, "read", map[string]any{"path": "cf://browser_status", "arguments": map[string]any{}}).StructuredContent.(map[string]any)
-	statusResult := status["capability_result"].(map[string]any)["result"].(map[string]any)
+	status := call(t, session, "browser_read", map[string]any{"action": "status"}).StructuredContent.(map[string]any)
+	statusResult := status["result"].(map[string]any)
 	healthResult := statusResult["health"].(map[string]any)
 	if healthResult["ok"] != true {
 		t.Fatalf("browser health not ok: %#v", statusResult)
 	}
 
-	createPayload, err := json.Marshal(map[string]any{"url": pageURL, "trace": true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	created := call(t, session, "write", map[string]any{"path": "cf://browser_tab_create", "content": string(createPayload)}).StructuredContent.(map[string]any)
-	createdResult := created["capability_result"].(map[string]any)["result"].(map[string]any)
+	created := call(t, session, "browser_action", map[string]any{"action": "tab_create", "url": pageURL, "trace": true}).StructuredContent.(map[string]any)
+	createdResult := created["result"].(map[string]any)
 	tabID, _ := createdResult["tabId"].(string)
 	if tabID == "" {
-		t.Fatalf("virtual tab create returned no tab id: %#v", createdResult)
+		t.Fatalf("grouped tab create returned no tab id: %#v", createdResult)
 	}
 	defer func() {
 		_, _ = client.destroySession(context.Background(), NoInput{})
 	}()
 
-	snapshot := call(t, session, "read", map[string]any{
-		"path":      "cf://browser_snapshot",
-		"arguments": map[string]any{"tabId": tabID, "format": "json"},
-	}).StructuredContent.(map[string]any)
-	snapshotResult := snapshot["capability_result"].(map[string]any)["result"].(map[string]any)
+	snapshot := call(t, session, "browser_read", map[string]any{"action": "snapshot", "tabId": tabID, "format": "json"}).StructuredContent.(map[string]any)
+	snapshotResult := snapshot["result"].(map[string]any)
 	if snapshotResult["snapshot"] == "" {
-		t.Fatalf("virtual snapshot missing content: %#v", snapshotResult)
+		t.Fatalf("grouped snapshot missing content: %#v", snapshotResult)
 	}
 
-	evalPayload, err := json.Marshal(map[string]any{"tabId": tabID, "expression": "document.title"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	evaluated := call(t, session, "write", map[string]any{"path": "cf://browser_evaluate", "content": string(evalPayload)}).StructuredContent.(map[string]any)
-	evalResult := evaluated["capability_result"].(map[string]any)["result"].(map[string]any)
+	evaluated := call(t, session, "browser_action", map[string]any{"action": "evaluate", "tabId": tabID, "expression": "document.title"}).StructuredContent.(map[string]any)
+	evalResult := evaluated["result"].(map[string]any)
 	if evalResult["ok"] != true {
-		t.Fatalf("virtual evaluate not ok: %#v", evalResult)
+		t.Fatalf("grouped evaluate not ok: %#v", evalResult)
 	}
 
-	stats := call(t, session, "read", map[string]any{
-		"path":      "cf://browser_stats",
-		"arguments": map[string]any{"tabId": tabID},
-	}).StructuredContent.(map[string]any)
-	statsResult := stats["capability_result"].(map[string]any)["result"].(map[string]any)
+	stats := call(t, session, "browser_read", map[string]any{"action": "stats", "tabId": tabID}).StructuredContent.(map[string]any)
+	statsResult := stats["result"].(map[string]any)
 	if statsResult["tabId"] != tabID {
-		t.Fatalf("virtual stats mismatch: %#v", statsResult)
+		t.Fatalf("grouped stats mismatch: %#v", statsResult)
 	}
 
-	closePayload, err := json.Marshal(map[string]any{"scope": "tab", "tabId": tabID})
-	if err != nil {
-		t.Fatal(err)
-	}
-	call(t, session, "write", map[string]any{"path": "cf://browser_close", "content": string(closePayload)})
+	call(t, session, "browser_admin", map[string]any{"action": "close", "scope": "tab", "tabId": tabID})
 }

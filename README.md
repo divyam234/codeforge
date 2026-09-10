@@ -1,6 +1,6 @@
 # CodeForge
 
-CodeForge is a compact, model-neutral coding harness written in Go. ChatGPT or another MCP client performs the reasoning; CodeForge keeps a small top-level MCP surface for common workspace/file/search/command operations and exposes secondary functionality through discoverable `cf://` virtual capabilities.
+CodeForge is a compact, model-neutral coding harness written in Go. ChatGPT or another MCP client performs the reasoning; CodeForge advertises 20 first-class MCP tools covering workspace/file/search/command operations, development workflows, and grouped browser operations.
 
 It uses the official `github.com/modelcontextprotocol/go-sdk` (currently `v1.8.0-pre.2`) and runs as a streamable HTTP MCP server on port 8080. Logs go to stderr.
 
@@ -11,10 +11,10 @@ workspace + instructions
        ↓
 read / find / search
        ↓
-read cf:// when secondary capabilities are needed
-       ↓
-read cf://<name> for docs/schema → invoke through read or write
-       ↓
+doctor / ast_grep / ast_edit / plan / todo / lsp_inspect
+        ↓
+browser_read / browser_action / browser_admin with action enums
+        ↓
 edit / write / bash
        ↓
 job_status poll/list/wait ↔ job_control lifecycle actions
@@ -22,19 +22,18 @@ job_status poll/list/wait ↔ job_control lifecycle actions
 validation → final response
 ```
 
-CodeForge is cwd-scoped. Pass `cwd` explicitly when working in a subdirectory. There is no project selection workflow. `cf://plan_control` owns persisted plan/build transitions, `cf://plan_status` inspects them, and `cf://todo_view`/`cf://todo_update` split read-only task inspection from task mutation. Todo and workflow state are scoped from `cwd` to the containing Git repository root when available, otherwise to the resolved `cwd`.
+CodeForge is cwd-scoped. Pass `cwd` explicitly when working in a subdirectory. There is no project selection workflow. `plan` owns persisted plan/build transitions (`op=draft` for a read-only draft and `op=status` for inspection), and `todo` covers task inspection (`op=view`) and mutation. Todo and workflow state are scoped from `cwd` to the containing Git repository root when available, otherwise to the resolved `cwd`.
 
 ## Tool Surface
 
-CodeForge intentionally keeps the always-advertised MCP tool list small. The default top-level surface is 11 tools:
+CodeForge advertises 20 first-class MCP tools. The core surface is 11 tools:
 
 | Tool | Purpose |
 |---|---|
 | `workspace` | Inspect workspace root, resolved cwd, command/environment policy, Git repo/branch/HEAD/dirty files, state DB, and workflow state. |
 | `instructions` | Load applicable AGENTS.md files in broad-to-specific scope order. |
-| `read` | Read files, directories, zip entries, SQLite tables/queries, notebooks, URLs, `workspace://` paths, and discover/invoke read-only `cf://` capabilities. PDFs are supported when `pdftotext` is installed. |
-| `publish_image` | Return a local PNG, JPEG, WebP, or non-animated GIF as inline MCP image content. |
-| `write` | Atomically create/replace file, zip, or SQLite content, or invoke a mutating `cf://` capability with a JSON argument object. |
+| `read` | Read files, directories, zip entries, SQLite tables/queries, notebooks, URLs, and `workspace://` paths. PDFs are supported when `pdftotext` is installed. |
+| `write` | Atomically create/replace file, zip, or SQLite content. |
 | `edit` | Apply hash-anchored line edits against a `read` snapshot; supports retry-safe `operation_id`. |
 | `find` | Find paths using glob patterns such as `**/*.go`. |
 | `search` | Search text files and zip entries with literal or regex matching and line hashes. |
@@ -42,13 +41,13 @@ CodeForge intentionally keeps the always-advertised MCP tool list small. The def
 | `job_status` | Poll/list retained jobs or wait for readiness, exit, or an output regex without mutating process state. |
 | `job_control` | Start and control retained jobs, including stable names, readiness checks, restart policy, stdin, process-tree signals, explicit restart, cancel, and forget. |
 
-Secondary capabilities do not consume top-level MCP tool slots. Read `cf://` to list them and `cf://<name>` to inspect a capability's description and input schema. Read-only capabilities execute through `read` with `arguments`; mutating capabilities execute through `write` by placing a JSON object in `content`. The built-in virtual set includes `doctor`, `ast_grep`, `ast_preview`, `ast_rewrite`, `plan_draft`, `plan_status`, `plan_control`, `todo_view`, `todo_update`, and `lsp_inspect`. When CamoFox is configured, its browser operations are mounted the same way.
+Development tools are first-class MCP tools: `doctor`, `ast_grep`, `ast_edit`, `plan`, `todo`, and `lsp_inspect`. Browser operations are grouped into `browser_read`, `browser_action`, and `browser_admin` with `action` enums. The full surface is 20 tools.
 
-Virtual calls are validated against the same inferred/transformed JSON schemas used by ordinary MCP tools. Mutating virtual capabilities also respect the persisted plan/build gate, so moving a capability behind `cf://` does not weaken validation or workflow enforcement.
+All tools use the same inferred/transformed JSON schemas and persisted plan/build gate. Browser mutations through `browser_action` and `browser_admin` respect the gate.
 
-`cf://plan_control` action `start` enters read-only plan mode. In plan mode, inspection tools remain available while `write`, `edit`, `cf://ast_rewrite`, `cf://todo_update`, `bash`, and mutating `job_control` actions are blocked until the plan is approved and build mode is entered.
+`plan op=start` enters read-only plan mode. In plan mode, inspection tools remain available while `write`, `edit`, `ast_edit apply=true`, `todo` mutations, `bash`, `browser_action`, `browser_admin`, and mutating `job_control` actions are blocked until the plan is approved and build mode is entered.
 
-`cf://todo_update` action `set` accepts `todos=[{content,status,priority,phase}]`; statuses are schema-constrained to `pending`, `in_progress`, `completed`, `cancelled`, or `abandoned`. Model-correctable state errors remain structured in the capability payload, while schema-invalid actions or enum values are rejected before handler execution.
+`todo op=set` accepts `todos=[{content,status,priority,phase}]`; statuses are schema-constrained to `pending`, `in_progress`, `completed`, `cancelled`, or `abandoned`. Model-correctable state errors remain structured in the tool payload, while schema-invalid actions or enum values are rejected before handler execution.
 
 `find` and `search` use `ripgrep` when `rg` is available on `PATH`, and otherwise use the built-in Go scanner. The ripgrep backend respects `.gitignore`, `.ignore`, and `.rgignore` by default, skips binary files, and supports hidden/ignored opt-ins plus exclusion globs. Results identify their backend and whether they were truncated. The native fallback preserves the same typed result shape but warns that it does not apply ignore files. Narrow a truncated query rather than paging through broad results.
 
@@ -99,13 +98,13 @@ CodeForge supports two annotation profiles through `CODEFORGE_ANNOTATION_PROFILE
 | `sandbox-open` (default) | Forces `openWorldHint=true` for every tool, matching the intended isolated sandbox deployment. |
 | `accurate` | Preserves each tool's semantic open-world value: local read-only/mutation tools are closed-world, while network-capable tools such as URL `read` remain open-world. |
 
-Read-only top-level tools advertise `readOnlyHint=true` and `idempotentHint=true`; mutation tools advertise both as false. Process inspection and mutation remain split between `job_status` and `job_control`. Virtual capabilities carry their own read-only/mutating classification in the `cf://` catalog and are routed through `read` or `write` accordingly.
+Read-only tools advertise `readOnlyHint=true` and `idempotentHint=true`; mutation tools advertise both as false. Process inspection and mutation remain split between `job_status` and `job_control`, while browser inspection, ordinary operations, and destructive administration are split between `browser_read`, `browser_action`, and `browser_admin`.
 
 ## Cwd-Scoped Operation
 
-`CODEFORGE_WORKSPACE_ROOT` is the allowed workspace root. Relative `cwd` values resolve below that root. Absolute `cwd` values must also stay inside the root after symlink resolution. The `read` and `publish_image` tools can inspect absolute paths outside the workspace; mutations through `write`, `edit`, and mutating `cf://` capabilities remain workspace-confined.
+`CODEFORGE_WORKSPACE_ROOT` is the allowed workspace root. Relative `cwd` values resolve below that root. Absolute `cwd` values must also stay inside the root after symlink resolution. The `read` tool can inspect absolute paths outside the workspace; mutations through `write`, `edit`, `ast_edit`, `todo`, `plan`, `browser_action`, `browser_admin`, and other mutating tools remain workspace-confined.
 
-`workspace` returns the workspace root, resolved cwd, command/environment policies, workflow state, and Git metadata when `cwd` is inside a repository: repository root, branch, HEAD, dirty state, and changed paths. Use `cf://doctor` when you need deeper harness/runtime diagnostics, and `instructions` to load applicable `AGENTS.md` files from workspace/repo/ancestor directories in broad-to-specific order.
+`workspace` returns the workspace root, resolved cwd, command/environment policies, workflow state, and Git metadata when `cwd` is inside a repository: repository root, branch, HEAD, dirty state, and changed paths. Use `doctor` when you need deeper harness/runtime diagnostics, and `instructions` to load applicable `AGENTS.md` files from workspace/repo/ancestor directories in broad-to-specific order.
 
 Example file read:
 
@@ -146,16 +145,6 @@ Example SQLite read:
 }
 ```
 
-## Publishing Images
-
-`publish_image` sends image bytes inline in the MCP tool result so ChatGPT or another MCP client can view or analyze a local image. It does not host the file or create a public download URL. Relative paths resolve from `cwd`; absolute local paths are also accepted. Payloads are limited by `CODEFORGE_MAX_FILE_BYTES`.
-
-```json
-{
-  "path": "/home/me/screenshots/result.png"
-}
-```
-
 ## Hash-Anchored Editing
 
 `read` defaults to `hashline` mode and returns a SHA-256 file snapshot plus addressable lines:
@@ -190,7 +179,7 @@ Edits fail safely when the snapshot or line hashes are stale, ranges overlap, ou
 
 Replacements spanning more than 100 lines are rejected unless that edit sets `allow_large_range` to `true`. This opt-in is intended for deliberate broad rewrites, not routine changes.
 
-Prefer `edit`, `write`, or `ast_rewrite` for direct file changes over ad hoc Python, shell scripts, `sed`, or similar commands. Use `ast_preview` before a repeated structural rewrite. Command-driven file mutation remains appropriate for formatters, generators, migrations, and scripts the user explicitly requests.
+Prefer `edit`, `write`, or `ast_edit` for direct file changes over ad hoc Python, shell scripts, `sed`, or similar commands. Preview repeated structural rewrites with `ast_edit apply=false`. Command-driven file mutation remains appropriate for formatters, generators, migrations, and scripts the user explicitly requests.
 
 Model-selection smoke check for a connected client:
 
@@ -229,7 +218,7 @@ Poll retained work with `job_status`, or use `action=wait` when waiting for a st
 
 ## LSP
 
-`cf://lsp_inspect` currently implements only read-only operations:
+`lsp_inspect` currently implements only read-only operations:
 
 - `status`: detected language tooling and availability.
 - `capabilities`: supported CodeForge LSP inspection actions.
@@ -239,7 +228,7 @@ Semantic mutations such as rename are intentionally not exposed until CodeForge 
 
 ## Browser Capabilities
 
-CodeForge targets the `jo-inc/camofox-browser` HTTP API and mounts browser operations as `cf://browser_*` virtual capabilities instead of additional top-level MCP tools. Read `cf://` to discover the catalog and annotations (`read_only`, `destructive`, `open_world`), then read `cf://<name>` for the exact input schema. The adapter uses canonical per-tab routes where available; deprecated upstream `/tabs/open`, `/navigate`, and `/snapshot` aliases are covered by their canonical equivalents, while `/act` is used only for behavior with no canonical route such as hover, scroll-into-view, richer waits, and double-click.
+CodeForge targets the `jo-inc/camofox-browser` HTTP API and exposes browser operations as three first-class MCP tools: `browser_read` for inspection, `browser_action` for ordinary operations, and `browser_admin` for destructive cleanup. Select each operation with its `action` enum. The adapter uses canonical per-tab routes where available; deprecated upstream `/tabs/open`, `/navigate`, and `/snapshot` aliases are covered by their canonical equivalents, while `/act` is used only for behavior with no canonical route such as hover, scroll-into-view, richer waits, and double-click.
 
 Start the browser server separately, for example:
 
@@ -251,7 +240,7 @@ podman run --rm -p 127.0.0.1:9377:9377 \
   ghcr.io/jo-inc/camofox-browser:latest
 ```
 
-The adapter covers lifecycle/status and runtime OpenAPI discovery; tab creation/listing/navigation/snapshots/screenshots/interactions/uploads; paginated links, image data, captured downloads and destructive download consumption, tab stats; JavaScript evaluation and structured extraction; cookie import; tab/group/session closure; trace list/download/delete; Prometheus metrics; pressure cleanup preview/apply; persistence storage reset; optional VNC storage export/status; and the YouTube transcript plugin. Screenshots are returned as base64 in structured virtual output, and trace ZIPs are base64 because the virtual capability transport is JSON.
+The adapter covers lifecycle/status and runtime OpenAPI discovery; tab creation/listing/navigation/snapshots/screenshots/interactions/uploads; paginated links, image data, captured downloads and destructive download consumption, tab stats; JavaScript evaluation and structured extraction; cookie import; tab/group/session closure; trace list/download/delete; Prometheus metrics; pressure cleanup preview/apply; persistence storage reset; optional VNC storage export/status; and the YouTube transcript plugin. Screenshots are returned as MCP image content, and trace ZIPs are base64 in structured output.
 
 `CODEFORGE_CAMOFOX_ACCESS_KEY` matches jo-inc `CAMOFOX_ACCESS_KEY` and gates ordinary routes. `CODEFORGE_CAMOFOX_API_KEY` matches `CAMOFOX_API_KEY` for sensitive session APIs such as cookie import. `CODEFORGE_CAMOFOX_ADMIN_KEY` matches `CAMOFOX_ADMIN_KEY` and is sent as `x-admin-key` for browser shutdown. The configured `userId` and default `sessionKey` are injected by CodeForge. `/metrics` requires `PROMETHEUS_ENABLED=1`; VNC routes are optional and disabled in the stock image configuration.
 

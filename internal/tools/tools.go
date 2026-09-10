@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"image/gif"
 	"io"
 	"net/http"
 	"os"
@@ -29,7 +28,6 @@ import (
 	proc "github.com/divyam234/codeforge/internal/process"
 	"github.com/divyam234/codeforge/internal/storage"
 	"github.com/divyam234/codeforge/internal/workspace"
-	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 	_ "modernc.org/sqlite"
 )
 
@@ -50,7 +48,6 @@ type Registry struct {
 	operationMu   sync.Mutex
 	todoCache     map[string]*todoState
 	workflowCache map[string]*workflowState
-	virtuals      map[string]virtualCapability
 }
 
 type todoScope struct {
@@ -156,42 +153,26 @@ type InstructionFile struct {
 
 type ReadInput struct {
 	CWDInput
-	Path          string         `json:"path" jsonschema:"File/directory path, HTTP URL, or cf:// virtual capability URI."`
-	StartLine     int            `json:"start_line,omitempty" jsonschema:"Optional first line, one-based. Use line bounds only for files expected to exceed 500 lines; otherwise omit both bounds to read the entire file once."`
-	EndLine       int            `json:"end_line,omitempty" jsonschema:"Optional last line, inclusive. Use line bounds only for files expected to exceed 500 lines; otherwise omit both bounds to read the entire file once."`
-	Mode          string         `json:"mode,omitempty" jsonschema:"File read mode: hashline or plain. Defaults to hashline."`
-	Depth         int            `json:"depth,omitempty" jsonschema:"Directory recursion depth from 0 to 20. Defaults to 2 for directories."`
-	MaxEntries    int            `json:"max_entries,omitempty" jsonschema:"Maximum directory entries to return."`
-	IncludeHidden bool           `json:"include_hidden,omitempty" jsonschema:"Include hidden files except ignored dependency and VCS directories."`
-	Query         string         `json:"query,omitempty" jsonschema:"SQLite query when reading a .db/.sqlite file."`
-	Arguments     map[string]any `json:"arguments,omitempty" jsonschema:"Arguments for executing a read-only cf:// capability. Omit to read that capability's docs/schema."`
+	Path          string `json:"path" jsonschema:"File/directory path or HTTP URL."`
+	StartLine     int    `json:"start_line,omitempty" jsonschema:"Optional first line, one-based. Use line bounds only for files expected to exceed 500 lines; otherwise omit both bounds to read the entire file once."`
+	EndLine       int    `json:"end_line,omitempty" jsonschema:"Optional last line, inclusive. Use line bounds only for files expected to exceed 500 lines; otherwise omit both bounds to read the entire file once."`
+	Mode          string `json:"mode,omitempty" jsonschema:"File read mode: hashline or plain. Defaults to hashline."`
+	Depth         int    `json:"depth,omitempty" jsonschema:"Directory recursion depth from 0 to 20. Defaults to 2 for directories."`
+	MaxEntries    int    `json:"max_entries,omitempty" jsonschema:"Maximum directory entries to return."`
+	IncludeHidden bool   `json:"include_hidden,omitempty" jsonschema:"Include hidden files except ignored dependency and VCS directories."`
+	Query         string `json:"query,omitempty" jsonschema:"SQLite query when reading a .db/.sqlite file."`
 }
 
 type ReadOutput struct {
-	CWD              string                     `json:"cwd"`
-	Path             string                     `json:"path"`
-	Type             string                     `json:"type"`
-	File             *workspace.ReadResult      `json:"file,omitempty"`
-	Entries          []workspace.TreeEntry      `json:"entries,omitempty"`
-	Content          string                     `json:"content,omitempty"`
-	Tables           []string                   `json:"tables,omitempty"`
-	Rows             []map[string]any           `json:"rows,omitempty"`
-	Capabilities     []VirtualCapabilitySummary `json:"capabilities,omitempty"`
-	Capability       *VirtualCapabilityInfo     `json:"capability,omitempty"`
-	CapabilityResult *VirtualCapabilityResult   `json:"capability_result,omitempty"`
-	Truncated        bool                       `json:"truncated,omitempty"`
-}
-
-type PublishImageInput struct {
-	CWDInput
-	Path string `json:"path" jsonschema:"Image path relative to cwd, or an absolute local path. Supported formats: PNG, JPEG, WebP, and non-animated GIF."`
-}
-
-type PublishImageOutput struct {
-	CWD      string `json:"cwd"`
-	Path     string `json:"path"`
-	MIMEType string `json:"mime_type"`
-	Bytes    int    `json:"bytes"`
+	CWD       string                `json:"cwd"`
+	Path      string                `json:"path"`
+	Type      string                `json:"type"`
+	File      *workspace.ReadResult `json:"file,omitempty"`
+	Entries   []workspace.TreeEntry `json:"entries,omitempty"`
+	Content   string                `json:"content,omitempty"`
+	Tables    []string              `json:"tables,omitempty"`
+	Rows      []map[string]any      `json:"rows,omitempty"`
+	Truncated bool                  `json:"truncated,omitempty"`
 }
 
 type WriteInput struct {
@@ -204,14 +185,13 @@ type WriteInput struct {
 }
 
 type WriteOutput struct {
-	CWD              string                   `json:"cwd"`
-	Type             string                   `json:"type"`
-	Result           workspace.WriteResult    `json:"result,omitempty"`
-	Archive          map[string]any           `json:"archive,omitempty"`
-	SQLite           map[string]any           `json:"sqlite,omitempty"`
-	CapabilityResult *VirtualCapabilityResult `json:"capability_result,omitempty"`
-	OperationID      string                   `json:"operation_id,omitempty"`
-	Replayed         bool                     `json:"replayed,omitempty"`
+	CWD         string                `json:"cwd"`
+	Type        string                `json:"type"`
+	Result      workspace.WriteResult `json:"result,omitempty"`
+	Archive     map[string]any        `json:"archive,omitempty"`
+	SQLite      map[string]any        `json:"sqlite,omitempty"`
+	OperationID string                `json:"operation_id,omitempty"`
+	Replayed    bool                  `json:"replayed,omitempty"`
 }
 
 type AstGrepInput struct {
@@ -447,18 +427,16 @@ type LSPInput struct {
 
 func (r *Registry) Register(server *mcp.Server) {
 	r.MCPServer = server
-	r.virtuals = make(map[string]virtualCapability)
 
 	workspaceSpec := readTool("workspace", "Inspect workspace", "Use this when you need the resolved cwd, workspace boundary, Git state, command/environment policy, or workflow mode. Do not use this to load repository instructions or ordinary source files.")
 	mcp.AddTool(server, workspaceSpec, r.workspaceInfo)
 	mcp.AddTool(server, readTool("instructions", "Load repository instructions", "Use this to load applicable AGENTS.md files for a cwd in broad-to-specific scope order. Call it when starting substantial work or after changing cwd; do not use this to read ordinary documentation."), r.instructions)
 
-	readSpec := openWorldReadTool("read", "Read path, URL, or virtual capability", "Use this for exact files, directories, archives, databases, notebooks, PDFs, HTTP URLs, and cf:// capability discovery. For text files expected to be 500 lines or fewer, omit start_line and end_line and read the entire file once instead of rereading; read cf:// to list virtual capabilities, cf://<name> for docs/schema, and pass arguments to execute read-only virtual capabilities.")
+	readSpec := openWorldReadTool("read", "Read path or URL", "Use this for exact files, directories, archives, databases, notebooks, PDFs, and HTTP URLs. For text files expected to be 500 lines or fewer, omit start_line and end_line and read the entire file once instead of rereading.")
 	readSpec.InputSchemaTransform = readInputSchema
 	mcp.AddTool(server, readSpec, r.read)
-	mcp.AddContentTool(server, readTool("publish_image", "Show a local image", "Use this to make a PNG, JPEG, WebP, or non-animated GIF available for model inspection. The path may be relative to cwd or an absolute local path."), r.publishImage)
 
-	writeSpec := destructiveLocalTool("write", "Create content or execute virtual mutations", "Use this to create or replace a complete file, archive entry, or SQLite row, or execute a mutating cf:// capability by writing a JSON args object to its URI. Use operation_id for retry-safe direct content mutations.")
+	writeSpec := destructiveLocalTool("write", "Create or replace content", "Use this to create or replace a complete file, archive entry, or SQLite row. Use operation_id for retry-safe mutations.")
 	writeSpec.InputSchemaTransform = writeInputSchema
 	writeSpec.InvokingStatus, writeSpec.InvokedStatus = "Writing content", "Content written"
 	mcp.AddTool(server, writeSpec, r.write)
@@ -470,11 +448,11 @@ func (r *Registry) Register(server *mcp.Server) {
 	findSpec := readTool("find", "Find paths by glob", "Use this when you know a filename or glob pattern but not the exact location. It uses ripgrep when available, respects ignore files, reports truncation, and should be narrowed instead of paging broad results.")
 	findSpec.InputSchemaTransform = findInputSchema
 	mcp.AddTool(server, findSpec, r.find)
-	searchSpec := readTool("search", "Search text content", "Use this to locate literal or regular-expression matches and receive paths, line numbers, and line hashes. It uses ripgrep when available; narrow the path, glob, or query instead of paging broad results, and use cf://ast_grep for structural syntax.")
+	searchSpec := readTool("search", "Search text content", "Use this to locate literal or regular-expression matches and receive paths, line numbers, and line hashes. It uses ripgrep when available; narrow the path, glob, or query instead of paging broad results, and use ast_grep for structural syntax.")
 	searchSpec.InputSchemaTransform = searchInputSchema
 	mcp.AddTool(server, searchSpec, r.search)
 
-	bashSpec := destructiveLocalTool("bash", "Run a foreground command", "Use this for normal Git, formatter, generator, migration, test, build, and diagnostic commands in cwd. Exactly one of argv or command is required and argv is preferred. Do not use Python, shell redirection, sed, or similar commands for ad hoc file edits; use write, edit, or cf://ast_rewrite instead. If promoted to background, continue with job_status.")
+	bashSpec := destructiveLocalTool("bash", "Run a foreground command", "Use this for normal Git, formatter, generator, migration, test, build, and diagnostic commands in cwd. Exactly one of argv or command is required and argv is preferred. Do not use Python, shell redirection, sed, or similar commands for ad hoc file edits; use write, edit, or ast_edit instead. If promoted to background, continue with job_status.")
 	bashSpec.InputSchemaTransform = bashInputSchema
 	bashSpec.InvokingStatus, bashSpec.InvokedStatus = "Running command", "Command finished"
 	mcp.AddTool(server, bashSpec, r.bash)
@@ -487,35 +465,24 @@ func (r *Registry) Register(server *mcp.Server) {
 	mcp.AddTool(server, jobControlSpec, r.jobControl)
 
 	doctorSpec := readTool("doctor", "Inspect harness health", "Use this to diagnose CodeForge, development-tool availability, runtime health, state storage, browser connectivity, and the MCP tool/skill contract in one structured call.")
-	addVirtualCapability(r, doctorSpec, r.doctor)
+	mcp.AddTool(server, doctorSpec, r.doctor)
 	astGrepSpec := readTool("ast_grep", "Search code syntax", "Use this when the request depends on code structure rather than plain text, such as locating calls regardless of formatting. It requires ast-grep; use search for ordinary text and find for filenames.")
 	astGrepSpec.InputSchemaTransform = astGrepInputSchema
-	addVirtualCapability(r, astGrepSpec, r.astGrep)
-	astPreviewSpec := readTool("ast_preview", "Preview structural rewrite", "Use this to preview one or more repeated ast-grep rewrites without modifying files. Review the returned rewrite output before executing cf://ast_rewrite, and use edit instead for small anchored changes.")
-	astPreviewSpec.InputSchemaTransform = astPreviewInputSchema
-	addVirtualCapability(r, astPreviewSpec, r.astPreview)
-	astRewriteSpec := destructiveLocalTool("ast_rewrite", "Apply structural rewrite", "Use this to apply repeated ast-grep rewrites after reviewing cf://ast_preview. Provide operation_id when retries are possible, and use edit instead when the change is small and can be anchored precisely.")
-	astRewriteSpec.InputSchemaTransform = astRewriteInputSchema
-	addVirtualCapability(r, astRewriteSpec, r.astRewrite)
-	planDraftSpec := readTool("plan_draft", "Draft a plan", "Use this to produce a read-only implementation plan from inspected evidence and constraints without changing persisted workflow mode. Use cf://plan_control only when the plan should become an active execution gate.")
-	planDraftSpec.InputSchemaTransform = planDraftInputSchema
-	addVirtualCapability(r, planDraftSpec, r.planDraft)
-	planStatusSpec := readTool("plan_status", "Inspect plan status", "Use this to inspect the current persisted plan/build workflow state, active plan identifier, and plan text without changing anything. Use cf://plan_control for workflow transitions.")
-	planStatusSpec.InputSchemaTransform = planStatusInputSchema
-	addVirtualCapability(r, planStatusSpec, r.planStatus)
-	planControlSpec := destructiveLocalTool("plan_control", "Change plan workflow", "Use this to mutate persisted workflow state with action=start, revise, approve, build, or reset. Supply operation_id when a client retry is possible; use cf://plan_status for inspection and cf://plan_draft for a non-persisted draft.")
-	planControlSpec.InputSchemaTransform = planControlInputSchema
-	addVirtualCapability(r, planControlSpec, r.planControl)
-	todoViewSpec := readTool("todo_view", "Inspect execution tasks", "Use this to read persisted multi-step execution tasks for the current repository without changing their status or contents. Use cf://todo_update only when task state must be mutated.")
-	addVirtualCapability(r, todoViewSpec, r.todoView)
-	todoUpdateSpec := destructiveLocalTool("todo_update", "Update execution tasks", "Use this to mutate persisted execution tasks with action=set, init, start, done, drop, rm, append, or archive. Supply operation_id for retry-safe updates, and use cf://todo_view for read-only inspection.")
-	todoUpdateSpec.InputSchemaTransform = todoUpdateInputSchema
-	addVirtualCapability(r, todoUpdateSpec, r.todoUpdate)
+	mcp.AddTool(server, astGrepSpec, r.astGrep)
+	astEditSpec := destructiveLocalTool("ast_edit", "Preview or apply structural rewrites", "Use this for repeated ast-grep rewrites. Set apply=false to preview and apply=true only after reviewing the preview; use edit for small anchored changes.")
+	astEditSpec.InputSchemaTransform = astEditInputSchema
+	mcp.AddTool(server, astEditSpec, r.astEdit)
+	planSpec := destructiveLocalTool("plan", "Draft or control execution plans", "Use this to draft a read-only plan with op=draft, inspect persisted state with op=status, or control the execution gate with start, revise, approve, build, and reset.")
+	planSpec.InputSchemaTransform = planInputSchema
+	mcp.AddTool(server, planSpec, r.plan)
+	todoSpec := destructiveLocalTool("todo", "Inspect or update execution tasks", "Use this to inspect persisted execution tasks with op=view or update them with set, init, start, done, drop, rm, append, and archive.")
+	todoSpec.InputSchemaTransform = todoInputSchema
+	mcp.AddTool(server, todoSpec, r.todo)
 	lspSpec := readTool("lsp_inspect", "Inspect language tooling", "Use this for detected language tooling, advertised capabilities, and compiler-backed diagnostics. This capability is intentionally read-only; unsupported semantic mutations such as rename are not exposed.")
 	lspSpec.InputSchemaTransform = lspInspectInputSchema
-	addVirtualCapability(r, lspSpec, r.lspInspect)
+	mcp.AddTool(server, lspSpec, r.lspInspect)
 
-	r.registerCamofoxVirtual()
+	r.registerCamofox(server)
 }
 
 func (r *Registry) workspaceInfo(ctx context.Context, input CWDInput) (WorkspaceOutput, error) {
@@ -688,12 +655,6 @@ func (r *Registry) read(ctx context.Context, input ReadInput) (ReadOutput, error
 	if err != nil {
 		return ReadOutput{}, err
 	}
-	if output, handled, err := r.readVirtual(ctx, ws.Root, input); handled {
-		return output, err
-	}
-	if input.Arguments != nil {
-		return ReadOutput{}, errors.New("arguments is only valid with cf:// capability paths")
-	}
 	if isHTTP(input.Path) {
 		content, err := readURL(input.Path)
 		return ReadOutput{CWD: ws.Root, Path: input.Path, Type: "url", Content: content}, err
@@ -758,66 +719,7 @@ func (r *Registry) read(ctx context.Context, input ReadInput) (ReadOutput, error
 	return ReadOutput{CWD: ws.Root, Path: file.Path, Type: "file", File: &file, Truncated: file.Truncated}, nil
 }
 
-func (r *Registry) publishImage(_ context.Context, input PublishImageInput) (*sdkmcp.CallToolResult, PublishImageOutput, error) {
-	ws, err := r.workspace(input.CWD)
-	if err != nil {
-		return nil, PublishImageOutput{}, err
-	}
-	abs, _, err := r.resolveReadPath(ws, input.Path)
-	if err != nil {
-		return nil, PublishImageOutput{}, err
-	}
-	info, err := os.Stat(abs)
-	if err != nil {
-		return nil, PublishImageOutput{}, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, PublishImageOutput{}, errors.New("image path must be a regular file")
-	}
-	if info.Size() > r.MaxFileBytes {
-		return nil, PublishImageOutput{}, fmt.Errorf("image size %d exceeds maximum %d bytes", info.Size(), r.MaxFileBytes)
-	}
-	file, err := os.Open(abs)
-	if err != nil {
-		return nil, PublishImageOutput{}, err
-	}
-	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, r.MaxFileBytes+1))
-	if err != nil {
-		return nil, PublishImageOutput{}, fmt.Errorf("read image: %w", err)
-	}
-	if int64(len(data)) > r.MaxFileBytes {
-		return nil, PublishImageOutput{}, fmt.Errorf("image exceeds maximum %d bytes", r.MaxFileBytes)
-	}
-	mimeType := http.DetectContentType(data)
-	switch mimeType {
-	case "image/png", "image/jpeg", "image/webp":
-	case "image/gif":
-		decoded, err := gif.DecodeAll(bytes.NewReader(data))
-		if err != nil {
-			return nil, PublishImageOutput{}, fmt.Errorf("decode GIF: %w", err)
-		}
-		if len(decoded.Image) != 1 {
-			return nil, PublishImageOutput{}, errors.New("animated GIF images are not supported")
-		}
-	default:
-		return nil, PublishImageOutput{}, fmt.Errorf("unsupported image type %q; use PNG, JPEG, WebP, or non-animated GIF", mimeType)
-	}
-	path := filepath.ToSlash(input.Path)
-	output := PublishImageOutput{CWD: ws.Root, Path: path, MIMEType: mimeType, Bytes: len(data)}
-	return &sdkmcp.CallToolResult{Content: []sdkmcp.Content{
-		&sdkmcp.ImageContent{Data: data, MIMEType: mimeType},
-	}}, output, nil
-}
-
 func (r *Registry) write(ctx context.Context, input WriteInput) (WriteOutput, error) {
-	ws, err := r.workspace(input.CWD)
-	if err != nil {
-		return WriteOutput{}, err
-	}
-	if output, handled, err := r.writeVirtual(ctx, ws.Root, input); handled {
-		return output, err
-	}
 	if err := r.requireBuildMode(ctx, input.CWD, "write"); err != nil {
 		return WriteOutput{}, err
 	}
@@ -956,7 +858,7 @@ func (r *Registry) astEdit(ctx context.Context, input AstEditInput) (AstEditOutp
 	if !input.Apply {
 		return r.astEditOnce(ctx, input)
 	}
-	output, replayed, err := withOperationReplay(ctx, r, input.CWD, "ast_rewrite", input.OperationID, input, func() (AstEditOutput, error) {
+	output, replayed, err := withOperationReplay(ctx, r, input.CWD, "ast_edit", input.OperationID, input, func() (AstEditOutput, error) {
 		return r.astEditOnce(ctx, input)
 	})
 	output.OperationID = input.OperationID
@@ -966,7 +868,7 @@ func (r *Registry) astEdit(ctx context.Context, input AstEditInput) (AstEditOutp
 
 func (r *Registry) astEditOnce(ctx context.Context, input AstEditInput) (AstEditOutput, error) {
 	if input.Apply {
-		if err := r.requireBuildMode(ctx, input.CWD, "ast_rewrite"); err != nil {
+		if err := r.requireBuildMode(ctx, input.CWD, "ast_edit"); err != nil {
 			return AstEditOutput{}, err
 		}
 	}
@@ -1013,7 +915,7 @@ func (r *Registry) plan(ctx context.Context, input PlanInput) (PlanOutput, error
 	if op == "draft" || op == "status" {
 		return r.planOnce(ctx, input)
 	}
-	output, replayed, err := withOperationReplay(ctx, r, input.CWD, "plan_control", input.OperationID, input, func() (PlanOutput, error) {
+	output, replayed, err := withOperationReplay(ctx, r, input.CWD, "plan", input.OperationID, input, func() (PlanOutput, error) {
 		return r.planOnce(ctx, input)
 	})
 	output.OperationID = input.OperationID
@@ -1077,7 +979,7 @@ func (r *Registry) planOnce(ctx context.Context, input PlanInput) (PlanOutput, e
 			return PlanOutput{}, err
 		}
 		if strings.TrimSpace(input.Markdown) == "" {
-			return PlanOutput{}, errors.New("markdown is required for plan_control action=revise")
+			return PlanOutput{}, errors.New("markdown is required for plan op=revise")
 		}
 		state.markdown = strings.TrimSpace(input.Markdown)
 		state.status = "draft"
@@ -1144,7 +1046,7 @@ func (r *Registry) todo(ctx context.Context, input TodoInput) (TodoOutput, error
 	if op == "view" {
 		return r.todoOnce(ctx, input)
 	}
-	output, replayed, err := withOperationReplay(ctx, r, input.CWD, "todo_update", input.OperationID, input, func() (TodoOutput, error) {
+	output, replayed, err := withOperationReplay(ctx, r, input.CWD, "todo", input.OperationID, input, func() (TodoOutput, error) {
 		return r.todoOnce(ctx, input)
 	})
 	output.OperationID = input.OperationID
@@ -1158,7 +1060,7 @@ func (r *Registry) todoOnce(ctx context.Context, input TodoInput) (TodoOutput, e
 		op = "view"
 	}
 	if op != "view" {
-		if err := r.requireBuildMode(ctx, input.CWD, "todo_update action="+op); err != nil {
+		if err := r.requireBuildMode(ctx, input.CWD, "todo op="+op); err != nil {
 			return TodoOutput{}, err
 		}
 	}
@@ -1195,7 +1097,7 @@ func (r *Registry) todoOnce(ctx context.Context, input TodoInput) (TodoOutput, e
 	case "archive":
 		next = nil
 	default:
-		err = todoValidationError{code: "invalid_op", message: "todo action must be set, init, view, start, done, drop, rm, append, or archive", field: "action", hint: "Use todo_view for inspection or todo_update with a supported action."}
+		err = todoValidationError{code: "invalid_op", message: "todo action must be set, init, view, start, done, drop, rm, append, or archive", field: "action", hint: "Use todo op=view for inspection or todo with a supported op."}
 	}
 	if err != nil {
 		if validation, ok := asTodoValidationError(err); ok {
@@ -1377,14 +1279,14 @@ func (r *Registry) requireBuildMode(ctx context.Context, cwd, tool string) error
 		return err
 	}
 	if state.mode == "plan" {
-		return fmt.Errorf("%s is blocked in plan mode; call plan_control action=approve then plan_control action=build before mutating files, todos, jobs, or commands", tool)
+		return fmt.Errorf("%s is blocked in plan mode; call plan op=approve then plan op=build before mutating files, todos, jobs, or commands", tool)
 	}
 	return nil
 }
 
 func validateActivePlan(planID string, state *workflowState) error {
 	if strings.TrimSpace(state.planID) == "" {
-		return errors.New("no active plan; call plan_control action=start first")
+		return errors.New("no active plan; call plan op=start first")
 	}
 	if strings.TrimSpace(planID) != "" && planID != state.planID {
 		return fmt.Errorf("plan_id %q is not active", planID)
@@ -2348,7 +2250,7 @@ func limitMarkdown(value string, maxChars int) (string, bool) {
 func runAstGrep(cwd string, args ...string) (string, error) {
 	bin, err := exec.LookPath("ast-grep")
 	if err != nil {
-		return "", errors.New("ast-grep executable is required for ast_grep, ast_preview, and ast_rewrite")
+		return "", errors.New("ast-grep executable is required for ast_grep and ast_edit")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -2372,7 +2274,7 @@ func cloneTodos(in []TodoPhase) []TodoPhase {
 
 func normalizeTodoSet(in []TodoSet) ([]TodoPhase, []string, error) {
 	if len(in) == 0 {
-		return nil, nil, todoValidationError{code: "missing_todos", message: "todo_update action=set requires todos", field: "todos", hint: "Call todo_update with action=set and todos containing content/status/priority entries."}
+		return nil, nil, todoValidationError{code: "missing_todos", message: "todo op=set requires todos", field: "todos", hint: "Call todo with op=set and todos containing content/status/priority entries."}
 	}
 	phaseIndex := map[string]int{}
 	seenTasks := map[string]bool{}
@@ -2467,7 +2369,7 @@ func flattenTodos(phases []TodoPhase) []TodoSet {
 
 func normalizeTodoList(in []TodoSeed) ([]TodoPhase, []string, error) {
 	if len(in) == 0 {
-		return nil, nil, todoValidationError{code: "missing_list", message: "todo_update action=init requires list", field: "list", hint: "Call todo_update with action=init and list containing phase/items entries."}
+		return nil, nil, todoValidationError{code: "missing_list", message: "todo op=init requires list", field: "list", hint: "Call todo with op=init and list containing phase/items entries."}
 	}
 	out := make([]TodoPhase, 0, len(in))
 	phaseIndex := map[string]int{}
@@ -2518,7 +2420,7 @@ func todoAppend(phases []TodoPhase, phase string, items []string) ([]TodoPhase, 
 		phase = "Todos"
 	}
 	if len(items) == 0 {
-		return nil, todoValidationError{code: "missing_items", message: "todo_update action=append requires items", field: "items", hint: "Call todo_update with action=append and one or more items."}
+		return nil, todoValidationError{code: "missing_items", message: "todo op=append requires items", field: "items", hint: "Call todo with op=append and one or more items."}
 	}
 	idx := findPhase(phases, phase)
 	if idx < 0 {
@@ -2602,10 +2504,10 @@ func findTodo(phases []TodoPhase, phase, task string, wholePhase bool) (int, int
 	if strings.TrimSpace(phase) != "" {
 		pi = findPhase(phases, phase)
 		if pi < 0 {
-			return 0, 0, todoValidationError{code: "missing_phase", message: fmt.Sprintf("todo phase %q not found", phase), field: "phase", hint: "Use todo_view to inspect phases, or todo_update action=append to create the phase."}
+			return 0, 0, todoValidationError{code: "missing_phase", message: fmt.Sprintf("todo phase %q not found", phase), field: "phase", hint: "Use todo op=view to inspect phases, or todo op=append to create the phase."}
 		}
 	} else if len(phases) == 0 {
-		return 0, 0, todoValidationError{code: "empty_todo", message: "todo list is empty", hint: "Call todo_update action=init before starting, completing, dropping, or removing tasks."}
+		return 0, 0, todoValidationError{code: "empty_todo", message: "todo list is empty", hint: "Call todo op=init before starting, completing, dropping, or removing tasks."}
 	}
 	if wholePhase {
 		return pi, -1, nil
@@ -2626,7 +2528,7 @@ func findTodo(phases []TodoPhase, phase, task string, wholePhase bool) (int, int
 	if len(matches) > 1 {
 		return 0, 0, todoValidationError{code: "ambiguous_task", message: fmt.Sprintf("todo task %q matched multiple tasks", task), field: "task", hint: "Provide the phase and a longer task substring."}
 	}
-	return 0, 0, todoValidationError{code: "missing_task", message: fmt.Sprintf("todo task %q not found", task), field: "task", hint: "Use todo_view to inspect tasks, or todo_update action=append to add the task."}
+	return 0, 0, todoValidationError{code: "missing_task", message: fmt.Sprintf("todo task %q not found", task), field: "task", hint: "Use todo op=view to inspect tasks, or todo op=append to add the task."}
 }
 
 func formatTodos(phases []TodoPhase) string {

@@ -28,3 +28,17 @@ func TestLoggerCanBeDirectedToStderr(t *testing.T) {
 		t.Fatalf("logger did not write to the configured stderr sink: %q", stderr.String())
 	}
 }
+
+func TestServerInstructionsExplainGroupedBrowserTools(t *testing.T) {
+	for _, text := range []string{
+		"Browser capabilities are first-class tools",
+		"browser_read",
+		"browser_action",
+		"browser_admin",
+		"action=tab_create",
+	} {
+		if !strings.Contains(serverInstructions, text) {
+			t.Errorf("server instructions do not contain %q", text)
+		}
+	}
+}

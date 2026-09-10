@@ -18,8 +18,8 @@
 - `cmd/codeforge/main.go` wires config, SQLite state, process management, MCP tools, and optional embedded OAuth into the streamable HTTP server.
 - `internal/tools` owns the public tool schemas and orchestration; `internal/mcp` is the SDK/HTTP adapter; `internal/workspace` enforces path and file-operation rules; `internal/process` owns foreground/background commands; `internal/oauth` owns ChatGPT OAuth; `internal/storage` persists runtime state.
 - Tool schemas are inferred from Go input/output structs. Register ordinary structured tools with `mcp.AddTool`; use `mcp.AddContentTool` only when a result must also carry MCP content such as an inline image.
-- Preserve the intentional path asymmetry: read-only inspection and `publish_image` may accept absolute paths outside `CODEFORGE_WORKSPACE_ROOT`, while mutations must remain workspace-confined.
-- Mutating tools must continue to respect the persisted `plan_control` approval/build gate. Tool failures should remain model-visible tool errors with actionable recovery guidance, not protocol errors.
+- Preserve the intentional path asymmetry: read-only inspection may accept absolute paths outside `CODEFORGE_WORKSPACE_ROOT`, while mutations must remain workspace-confined.
+- Mutating tools must continue to respect the persisted `plan` approval/build gate. Tool failures should remain model-visible tool errors with actionable recovery guidance, not protocol errors.
 - Logs belong on stderr. Successful typed tool calls must continue to expose `structuredContent`.
 
 ## Release

@@ -2,15 +2,10 @@ package tools
 
 import (
 	"archive/zip"
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"image"
-	"image/color"
-	"image/gif"
-	"image/png"
 	"io"
 	"log/slog"
 	"net/http"
@@ -103,16 +98,13 @@ func callEnvelope(t *testing.T, session *sdkmcp.ClientSession, name string, args
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	actualName, actualArgs, virtual := routeTestTool(t, name, args)
+	actualName, actualArgs := routeTestTool(name, args)
 	result, err := session.CallTool(ctx, &sdkmcp.CallToolParams{Name: actualName, Arguments: actualArgs})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if result.IsError {
 		t.Fatalf("tool %s failed: %#v", name, result.Content)
-	}
-	if virtual {
-		unwrapVirtualTestResult(t, name, result)
 	}
 	return result
 }
@@ -121,7 +113,7 @@ func callError(t *testing.T, session *sdkmcp.ClientSession, name string, args ma
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	actualName, actualArgs, _ := routeTestTool(t, name, args)
+	actualName, actualArgs := routeTestTool(name, args)
 	result, err := session.CallTool(ctx, &sdkmcp.CallToolParams{Name: actualName, Arguments: actualArgs})
 	if err != nil {
 		t.Fatal(err)
@@ -132,45 +124,47 @@ func callError(t *testing.T, session *sdkmcp.ClientSession, name string, args ma
 	return result
 }
 
-func routeTestTool(t *testing.T, name string, args map[string]any) (string, map[string]any, bool) {
-	t.Helper()
-	for _, candidate := range []string{"doctor", "ast_grep", "ast_preview", "plan_draft", "plan_status", "todo_view", "lsp_inspect"} {
-		if name == candidate {
-			return "read", map[string]any{"path": "cf://" + name, "arguments": args}, true
-		}
+func routeTestTool(name string, args map[string]any) (string, map[string]any) {
+	routed := make(map[string]any, len(args)+1)
+	for key, value := range args {
+		routed[key] = value
 	}
-	for _, candidate := range []string{"ast_rewrite", "plan_control", "todo_update"} {
-		if name == candidate {
-			content, err := json.Marshal(args)
-			if err != nil {
-				t.Fatal(err)
-			}
-			return "write", map[string]any{"path": "cf://" + name, "content": string(content)}, true
-		}
+	switch name {
+	case "ast_preview":
+		routed["apply"] = false
+		return "ast_edit", routed
+	case "ast_rewrite":
+		routed["apply"] = true
+		return "ast_edit", routed
+	case "plan_draft":
+		routed["op"] = "draft"
+		return "plan", routed
+	case "plan_status":
+		routed["op"] = "status"
+		return "plan", routed
+	case "plan_control":
+		routed["op"] = routed["action"]
+		delete(routed, "action")
+		return "plan", routed
+	case "todo_view":
+		routed["op"] = "view"
+		return "todo", routed
+	case "todo_update":
+		routed["op"] = routed["action"]
+		delete(routed, "action")
+		return "todo", routed
+	default:
+		return name, routed
 	}
-	return name, args, false
 }
 
-func unwrapVirtualTestResult(t *testing.T, name string, result *sdkmcp.CallToolResult) {
-	t.Helper()
-	envelope, ok := result.StructuredContent.(map[string]any)
-	if !ok || envelope["status"] != "ok" {
-		t.Fatalf("virtual tool %s returned invalid outer envelope: %#v", name, result.StructuredContent)
-	}
-	outer, ok := envelope["result"].(map[string]any)
-	if !ok {
-		t.Fatalf("virtual tool %s returned invalid read/write result: %#v", name, envelope["result"])
-	}
-	capability, ok := outer["capability_result"].(map[string]any)
-	if !ok {
-		t.Fatalf("virtual tool %s returned no capability result: %#v", name, outer)
-	}
-	envelope["result"] = capability["result"]
-	result.StructuredContent = envelope
-}
-
-func TestRegisterExposesCompactHarnessTools(t *testing.T) {
+func TestRegisterExposesDirectHarnessTools(t *testing.T) {
 	registry, _ := testRegistry(t)
+	client, err := NewCamofoxClient(CamofoxClientConfig{URL: "http://127.0.0.1:9377"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry.Camofox = client
 	session := connectRegistry(t, registry)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -185,7 +179,7 @@ func TestRegisterExposesCompactHarnessTools(t *testing.T) {
 			t.Fatalf("tool %s lacks typed schemas", tool.Name)
 		}
 	}
-	want := []string{"workspace", "instructions", "read", "publish_image", "write", "edit", "find", "search", "bash", "job_status", "job_control"}
+	want := []string{"workspace", "instructions", "read", "write", "edit", "find", "search", "bash", "job_status", "job_control", "doctor", "ast_grep", "ast_edit", "plan", "todo", "lsp_inspect", "browser_read", "browser_action", "browser_admin"}
 	if len(listed.Tools) != len(want) {
 		t.Fatalf("tool count = %d, want %d: %#v", len(listed.Tools), len(want), names)
 	}
@@ -194,9 +188,9 @@ func TestRegisterExposesCompactHarnessTools(t *testing.T) {
 			t.Fatalf("tool %s missing", name)
 		}
 	}
-	for _, removed := range []string{"project_list", "project_create", "project_select", "plan_list", "file_read", "command_run", "process_start", "ast_edit", "plan", "todo", "lsp", "job", "doctor", "ast_grep", "ast_preview", "ast_rewrite", "plan_draft", "plan_status", "plan_control", "todo_view", "todo_update", "lsp_inspect"} {
+	for _, removed := range []string{"project_list", "project_create", "project_select", "plan_list", "file_read", "command_run", "process_start", "lsp", "job", "ast_preview", "ast_rewrite", "plan_draft", "plan_status", "plan_control", "todo_view", "todo_update", "browser_status", "browser_start", "browser_snapshot"} {
 		if names[removed] {
-			t.Fatalf("virtualized/removed tool %s is still registered", removed)
+			t.Fatalf("removed tool %s is still registered", removed)
 		}
 	}
 }
@@ -217,17 +211,25 @@ func TestToolAnnotationsMatchHarnessCapabilities(t *testing.T) {
 		openWorld   bool
 	}
 	expected := map[string]expectedAnnotations{
-		"workspace":     {readOnly: true, idempotent: true, openWorld: true},
-		"instructions":  {readOnly: true, idempotent: true, openWorld: true},
-		"read":          {readOnly: true, idempotent: true, openWorld: true},
-		"publish_image": {readOnly: true, idempotent: true, openWorld: true},
-		"find":          {readOnly: true, idempotent: true, openWorld: true},
-		"search":        {readOnly: true, idempotent: true, openWorld: true},
-		"job_status":    {readOnly: true, idempotent: true, openWorld: true},
-		"write":         {openWorld: true},
-		"edit":          {openWorld: true},
-		"bash":          {openWorld: true},
-		"job_control":   {openWorld: true},
+		"workspace":      {readOnly: true, idempotent: true, openWorld: true},
+		"instructions":   {readOnly: true, idempotent: true, openWorld: true},
+		"read":           {readOnly: true, idempotent: true, openWorld: true},
+		"find":           {readOnly: true, idempotent: true, openWorld: true},
+		"search":         {readOnly: true, idempotent: true, openWorld: true},
+		"job_status":     {readOnly: true, idempotent: true, openWorld: true},
+		"write":          {openWorld: true},
+		"edit":           {openWorld: true},
+		"bash":           {openWorld: true},
+		"job_control":    {openWorld: true},
+		"doctor":         {readOnly: true, idempotent: true, openWorld: true},
+		"ast_grep":       {readOnly: true, idempotent: true, openWorld: true},
+		"ast_edit":       {openWorld: true},
+		"plan":           {openWorld: true},
+		"todo":           {openWorld: true},
+		"lsp_inspect":    {readOnly: true, idempotent: true, openWorld: true},
+		"browser_read":   {readOnly: true, openWorld: true},
+		"browser_action": {openWorld: true},
+		"browser_admin":  {destructive: true, openWorld: true},
 	}
 	for _, tool := range listed.Tools {
 		want, ok := expected[tool.Name]
@@ -554,75 +556,6 @@ func TestReadAllowsAbsolutePathsButMutationsStaySandboxed(t *testing.T) {
 	}
 	callError(t, session, "write", map[string]any{"path": filepath.Join(outside, "write.md"), "content": "nope"})
 	callError(t, session, "edit", map[string]any{"path": filePath, "snapshot": "bad", "edits": []any{map[string]any{"mode": "replace", "start_line": 1, "start_hash": "bad", "replacement": "nope"}}})
-}
-
-func TestPublishImageReturnsInlineImageContentFromAbsolutePath(t *testing.T) {
-	registry, _ := testRegistry(t)
-	session := connectRegistry(t, registry)
-	out := t.TempDir()
-	path := filepath.Join(out, "pixel.png")
-	var encoded bytes.Buffer
-	img := image.NewRGBA(image.Rect(0, 0, 1, 1))
-	img.Set(0, 0, color.RGBA{R: 0x25, G: 0x6f, B: 0xa1, A: 0xff})
-	if err := png.Encode(&encoded, img); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, encoded.Bytes(), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	result := call(t, session, "publish_image", map[string]any{"path": path})
-	if len(result.Content) != 1 {
-		t.Fatalf("content count = %d, want 1", len(result.Content))
-	}
-	published, ok := result.Content[0].(*sdkmcp.ImageContent)
-	if !ok || published.MIMEType != "image/png" || !bytes.Equal(published.Data, encoded.Bytes()) {
-		t.Fatalf("unexpected image content: %#v", result.Content[0])
-	}
-	metadata := result.StructuredContent.(map[string]any)
-	if metadata["path"] != filepath.ToSlash(path) || metadata["mime_type"] != "image/png" || metadata["bytes"] != float64(encoded.Len()) {
-		t.Fatalf("unexpected image metadata: %#v", metadata)
-	}
-}
-
-func TestPublishImageRejectsInvalidInputs(t *testing.T) {
-	registry, root := testRegistry(t)
-	session := connectRegistry(t, registry)
-	textPath := filepath.Join(root, "not-image.txt")
-	if err := os.WriteFile(textPath, []byte("not an image"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	unsupported := callError(t, session, "publish_image", map[string]any{"path": textPath})
-	if text, ok := unsupported.Content[0].(*sdkmcp.TextContent); !ok || !strings.Contains(text.Text, "unsupported image type") {
-		t.Fatalf("unexpected unsupported-format error: %#v", unsupported.Content)
-	}
-	callError(t, session, "publish_image", map[string]any{"path": root})
-	callError(t, session, "publish_image", map[string]any{"path": filepath.Join(root, "missing.png")})
-}
-
-func TestPublishImageRejectsAnimatedGIFAndOversizedFiles(t *testing.T) {
-	registry, root := testRegistry(t)
-	session := connectRegistry(t, registry)
-	palette := color.Palette{color.Black, color.White}
-	frame := image.NewPaletted(image.Rect(0, 0, 1, 1), palette)
-	var animated bytes.Buffer
-	if err := gif.EncodeAll(&animated, &gif.GIF{Image: []*image.Paletted{frame, frame}, Delay: []int{0, 1}}); err != nil {
-		t.Fatal(err)
-	}
-	animatedPath := filepath.Join(root, "animated.gif")
-	if err := os.WriteFile(animatedPath, animated.Bytes(), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	result := callError(t, session, "publish_image", map[string]any{"path": animatedPath})
-	if text, ok := result.Content[0].(*sdkmcp.TextContent); !ok || !strings.Contains(text.Text, "animated GIF") {
-		t.Fatalf("unexpected animated GIF error: %#v", result.Content)
-	}
-
-	registry.MaxFileBytes = 8
-	result = callError(t, session, "publish_image", map[string]any{"path": animatedPath})
-	if text, ok := result.Content[0].(*sdkmcp.TextContent); !ok || !strings.Contains(text.Text, "exceeds maximum") {
-		t.Fatalf("unexpected size-limit error: %#v", result.Content)
-	}
 }
 
 func TestReadWriteArchiveSQLiteURLAndInternalTargets(t *testing.T) {

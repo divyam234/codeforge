@@ -347,47 +347,84 @@ func TestCamofoxJoIncExtendedRoutes(t *testing.T) {
 	}
 }
 
-func TestBrowserVirtualCapabilitiesExposeFocusedSchemas(t *testing.T) {
+func TestBrowserToolsExposeGroupedActionSchemas(t *testing.T) {
 	client := newTestCamofoxClient(t, "http://127.0.0.1:9377")
-	registry := &Registry{Camofox: client, virtuals: make(map[string]virtualCapability)}
-	registry.registerCamofoxVirtual()
-
-	if len(registry.virtuals) != 30 {
-		t.Fatalf("browser virtual capability count = %d, want 30", len(registry.virtuals))
+	registry, _ := testRegistry(t)
+	registry.Camofox = client
+	session := connectRegistry(t, registry)
+	listed, err := session.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, name := range []string{
-		"browser_status", "browser_openapi", "browser_start", "browser_stop", "browser_tabs", "browser_tab_create", "browser_navigate",
-		"browser_snapshot", "browser_screenshot", "browser_act", "browser_upload", "browser_links", "browser_images", "browser_downloads",
-		"browser_downloads_consume", "browser_stats", "browser_evaluate", "browser_extract", "browser_import_cookies", "browser_close",
-		"browser_traces", "browser_trace_download", "browser_trace_delete", "browser_metrics", "browser_pressure_preview", "browser_pressure_cleanup",
-		"browser_storage_export", "browser_storage_reset", "browser_vnc_status", "browser_youtube_transcript",
-	} {
-		capability, ok := registry.virtuals[name]
-		if !ok {
-			t.Fatalf("missing browser virtual capability %q", name)
-		}
-		if capability.schema == nil {
-			t.Fatalf("browser virtual capability %q has no input schema", name)
+	tools := map[string]*sdkmcp.Tool{}
+	for _, tool := range listed.Tools {
+		tools[tool.Name] = tool
+	}
+	for _, name := range []string{"browser_read", "browser_action", "browser_admin"} {
+		if tools[name] == nil {
+			t.Fatalf("missing grouped browser tool %q", name)
 		}
 	}
+	assertSchemaValue(t, tools["browser_read"].InputSchema, []string{"properties", "action", "enum"}, []any{"status", "openapi", "tabs", "snapshot", "screenshot", "links", "images", "downloads", "stats", "extract", "traces", "trace_download", "metrics", "pressure_preview", "storage_export", "vnc_status", "youtube_transcript"})
+	assertSchemaValue(t, tools["browser_action"].InputSchema, []string{"properties", "action", "enum"}, []any{"start", "tab_create", "goto", "back", "forward", "refresh", "wait_ready", "wait_for", "click", "type", "press", "scroll", "hover", "scroll_into_view", "viewport", "upload", "evaluate", "import_cookies"})
+	assertSchemaValue(t, tools["browser_admin"].InputSchema, []string{"properties", "action", "enum"}, []any{"stop", "downloads_consume", "close", "trace_delete", "pressure_cleanup", "storage_reset"})
+	assertSchemaValue(t, tools["browser_action"].InputSchema, []string{"properties", "direction", "enum"}, []any{"up", "down", "left", "right"})
+	assertSchemaValue(t, tools["browser_action"].InputSchema, []string{"properties", "cookies", "maxItems"}, float64(500))
+	assertSchemaValue(t, tools["browser_read"].InputSchema, []string{"properties", "limit", "maximum"}, float64(20))
+}
 
-	if !registry.virtuals["browser_tabs"].summary.ReadOnly || !registry.virtuals["browser_traces"].summary.ReadOnly || !registry.virtuals["browser_downloads"].summary.ReadOnly || registry.virtuals["browser_tab_create"].summary.ReadOnly {
-		t.Fatalf("browser read/write semantics are not split correctly")
+func TestBrowserGroupedToolsDispatchOverMCP(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case r.Method == http.MethodGet && r.URL.Path == "/health":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case r.Method == http.MethodPost && r.URL.Path == "/tabs":
+			_ = json.NewEncoder(w).Encode(map[string]any{"tabId": "tab-1"})
+		case r.Method == http.MethodGet && r.URL.Path == "/tabs/tab-1/snapshot":
+			_ = json.NewEncoder(w).Encode(map[string]any{"snapshot": "hello", "url": "https://example.com"})
+		case r.Method == http.MethodPost && r.URL.Path == "/tabs/tab-1/evaluate":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case r.Method == http.MethodGet && r.URL.Path == "/tabs/tab-1/stats":
+			_ = json.NewEncoder(w).Encode(map[string]any{"tabId": "tab-1"})
+		case r.Method == http.MethodDelete && r.URL.Path == "/tabs/tab-1":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		default:
+			t.Fatalf("unexpected route %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	registry, _ := testRegistry(t)
+	registry.Camofox = newTestCamofoxClient(t, server.URL)
+	session := connectRegistry(t, registry)
+
+	status := call(t, session, "browser_read", map[string]any{"action": "status"}).StructuredContent.(map[string]any)
+	if status["action"] != "status" {
+		t.Fatalf("browser_read status action = %#v", status)
 	}
-	if registry.virtuals["browser_start"].summary.Destructive || !registry.virtuals["browser_stop"].summary.Destructive || !registry.virtuals["browser_downloads_consume"].summary.Destructive {
-		t.Fatalf("browser destructive semantics are not split correctly")
+	created := call(t, session, "browser_action", map[string]any{"action": "tab_create"}).StructuredContent.(map[string]any)
+	createdResult := created["result"].(map[string]any)
+	if createdResult["tabId"] != "tab-1" {
+		t.Fatalf("browser tab_create result = %#v", createdResult)
 	}
-	assertSchemaProperties(t, registry.virtuals["browser_tab_create"].schema, []string{"sessionKey", "listItemId", "url", "trace"}, nil)
-	assertSchemaValue(t, registry.virtuals["browser_navigate"].schema, []string{"properties", "action", "enum"}, []any{"goto", "back", "forward", "refresh"})
-	assertSchemaValue(t, registry.virtuals["browser_act"].schema, []string{"properties", "action", "enum"}, []any{"wait_ready", "wait_for", "click", "type", "press", "scroll", "hover", "scroll_into_view", "viewport"})
-	assertSchemaValue(t, registry.virtuals["browser_act"].schema, []string{"properties", "direction", "enum"}, []any{"up", "down", "left", "right"})
-	assertSchemaValue(t, registry.virtuals["browser_act"].schema, []string{"properties", "mode", "enum"}, []any{"fill", "keyboard"})
-	assertSchemaValue(t, registry.virtuals["browser_images"].schema, []string{"properties", "limit", "maximum"}, float64(20))
-	assertSchemaProperties(t, registry.virtuals["browser_import_cookies"].schema, []string{"cookies"}, []string{"cookies"})
-	assertSchemaValue(t, registry.virtuals["browser_snapshot"].schema, []string{"properties", "format", "enum"}, []any{"text", "json"})
-	assertSchemaValue(t, registry.virtuals["browser_snapshot"].schema, []string{"properties", "includeScreenshot", "enum"}, []any{"true", "false"})
-	assertSchemaValue(t, registry.virtuals["browser_import_cookies"].schema, []string{"properties", "cookies", "maxItems"}, float64(500))
-	assertSchemaValue(t, registry.virtuals["browser_upload"].schema, []string{"properties", "paths", "minItems"}, float64(1))
+	snapshot := call(t, session, "browser_read", map[string]any{"action": "snapshot", "tabId": "tab-1"}).StructuredContent.(map[string]any)
+	if snapshot["result"].(map[string]any)["snapshot"] != "hello" {
+		t.Fatalf("browser snapshot result = %#v", snapshot)
+	}
+	evaluated := call(t, session, "browser_action", map[string]any{"action": "evaluate", "tabId": "tab-1", "expression": "document.title"}).StructuredContent.(map[string]any)
+	if evaluated["result"].(map[string]any)["ok"] != true {
+		t.Fatalf("browser evaluate result = %#v", evaluated)
+	}
+	stats := call(t, session, "browser_read", map[string]any{"action": "stats", "tabId": "tab-1"}).StructuredContent.(map[string]any)
+	if stats["result"].(map[string]any)["tabId"] != "tab-1" {
+		t.Fatalf("browser stats result = %#v", stats)
+	}
+	closed := call(t, session, "browser_admin", map[string]any{"action": "close", "scope": "tab", "tabId": "tab-1"}).StructuredContent.(map[string]any)
+	if closed["result"].(map[string]any)["ok"] != true {
+		t.Fatalf("browser close result = %#v", closed)
+	}
 }
 
 func assertSchemaValue(t *testing.T, schema any, path []string, want any) {

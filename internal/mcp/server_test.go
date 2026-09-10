@@ -139,6 +139,17 @@ func TestServerDoesNotAdvertiseDeprecatedLoggingCapability(t *testing.T) {
 	}
 }
 
+func TestHTTPHandlerNegotiatesLatestStatelessProtocol(t *testing.T) {
+	session := connectTestClient(t, testServer())
+	init := session.InitializeResult()
+	if init == nil {
+		t.Fatal("missing discovery result")
+	}
+	if init.ProtocolVersion != LatestProtocolVersion {
+		t.Fatalf("protocol version = %q, want %q", init.ProtocolVersion, LatestProtocolVersion)
+	}
+}
+
 func TestRegistrationClosesAfterHTTPHandler(t *testing.T) {
 	server := NewServer("test", "1", "", slog.New(slog.NewTextHandler(io.Discard, nil)))
 	_ = server.HTTPHandler()

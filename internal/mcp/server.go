@@ -250,7 +250,7 @@ func actionableToolError(tool string, err error) error {
 	case strings.Contains(message, "stale") || strings.Contains(message, "snapshot") || strings.Contains(message, "line hash"):
 		next = "Read the file again in hashline mode and retry using the new snapshot and line hashes."
 	case strings.Contains(message, "plan mode"):
-		next = "Call plan_control with action=approve and then action=build before retrying this mutation."
+		next = "Call plan with op=approve and then op=build before retrying this mutation."
 	case strings.Contains(message, "not found") || strings.Contains(message, "no such file"):
 		next = "Use find for paths or search for symbols, then retry with an existing target."
 	case strings.Contains(message, "required"):
@@ -354,7 +354,7 @@ func (s *Server) HTTPHandler() http.Handler {
 	s.mu.Unlock()
 	mcpHandler := sdkmcp.NewStreamableHTTPHandler(
 		func(_ *http.Request) *sdkmcp.Server { return s.sdk },
-		&sdkmcp.StreamableHTTPOptions{DisableLocalhostProtection: true},
+		&sdkmcp.StreamableHTTPOptions{Stateless: true, DisableLocalhostProtection: true},
 	)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", s.healthHandler)

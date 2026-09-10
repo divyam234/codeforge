@@ -18,7 +18,7 @@ type AstRewriteInput struct {
 	CWDInput
 	Ops         []AstEditOp `json:"ops"`
 	Paths       []string    `json:"paths,omitempty"`
-	OperationID string      `json:"operation_id,omitempty" jsonschema:"Optional retry identity for the mutating ast_rewrite tool."`
+	OperationID string      `json:"operation_id,omitempty" jsonschema:"Optional retry identity for the mutating ast_edit tool."`
 }
 
 type TodoViewInput struct {

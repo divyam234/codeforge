@@ -501,102 +501,92 @@ type BrowserCloseOutput struct {
 	OK    bool   `json:"ok,omitempty"`
 }
 
-func (r *Registry) registerCamofoxVirtual() {
+type BrowserReadInput struct {
+	Action             string                `json:"action" jsonschema:"Read action: status, openapi, tabs, snapshot, screenshot, links, images, downloads, stats, extract, traces, trace_download, metrics, pressure_preview, storage_export, vnc_status, or youtube_transcript."`
+	TabID              string                `json:"tabId,omitempty"`
+	Format             string                `json:"format,omitempty"`
+	Offset             int                   `json:"offset,omitempty"`
+	IncludeScreenshot  string                `json:"includeScreenshot,omitempty"`
+	FullPage           bool                  `json:"fullPage,omitempty"`
+	Limit              int                   `json:"limit,omitempty"`
+	IncludeData        bool                  `json:"includeData,omitempty"`
+	MaxBytes           int64                 `json:"maxBytes,omitempty"`
+	Schema             *CamofoxExtractSchema `json:"schema,omitempty"`
+	Filename           string                `json:"filename,omitempty"`
+	MinIdleMS          *int                  `json:"minIdleMs,omitempty"`
+	MaxTabsToClose     *int                  `json:"maxTabsToClose,omitempty"`
+	MinTabsPerSession  *int                  `json:"minTabsPerSession,omitempty"`
+	CloseEmptySessions *bool                 `json:"closeEmptySessions,omitempty"`
+	URL                string                `json:"url,omitempty"`
+	Languages          []string              `json:"languages,omitempty"`
+}
+
+type BrowserActionInput struct {
+	CWDInput
+	Action         string          `json:"action" jsonschema:"Browser action: start, tab_create, goto, back, forward, refresh, wait_ready, wait_for, click, type, press, scroll, hover, scroll_into_view, viewport, upload, evaluate, or import_cookies."`
+	SessionKey     string          `json:"sessionKey,omitempty"`
+	ListItemID     string          `json:"listItemId,omitempty"`
+	URL            string          `json:"url,omitempty"`
+	Trace          bool            `json:"trace,omitempty"`
+	TabID          string          `json:"tabId,omitempty"`
+	Macro          string          `json:"macro,omitempty"`
+	Query          string          `json:"query,omitempty"`
+	Ref            string          `json:"ref,omitempty"`
+	Selector       string          `json:"selector,omitempty"`
+	Text           string          `json:"text,omitempty"`
+	Submit         bool            `json:"submit,omitempty"`
+	PressEnter     bool            `json:"pressEnter,omitempty"`
+	Mode           string          `json:"mode,omitempty"`
+	Delay          int             `json:"delay,omitempty"`
+	Key            string          `json:"key,omitempty"`
+	Direction      string          `json:"direction,omitempty"`
+	Amount         int             `json:"amount,omitempty"`
+	Timeout        int             `json:"timeout,omitempty"`
+	WaitForNetwork *bool           `json:"waitForNetwork,omitempty"`
+	DismissConsent bool            `json:"dismissConsent,omitempty"`
+	TimeMS         int             `json:"timeMs,omitempty"`
+	LoadState      string          `json:"loadState,omitempty"`
+	DoubleClick    bool            `json:"doubleClick,omitempty"`
+	Width          int             `json:"width,omitempty"`
+	Height         int             `json:"height,omitempty"`
+	Paths          []string        `json:"paths,omitempty"`
+	Expression     string          `json:"expression,omitempty"`
+	Cookies        []CamofoxCookie `json:"cookies,omitempty"`
+}
+
+type BrowserAdminInput struct {
+	CWDInput
+	Action             string `json:"action" jsonschema:"Destructive browser action: stop, downloads_consume, close, trace_delete, pressure_cleanup, or storage_reset."`
+	TabID              string `json:"tabId,omitempty"`
+	IncludeData        bool   `json:"includeData,omitempty"`
+	MaxBytes           int64  `json:"maxBytes,omitempty"`
+	Scope              string `json:"scope,omitempty"`
+	ListItemID         string `json:"listItemId,omitempty"`
+	Filename           string `json:"filename,omitempty"`
+	MinIdleMS          *int   `json:"minIdleMs,omitempty"`
+	MaxTabsToClose     *int   `json:"maxTabsToClose,omitempty"`
+	MinTabsPerSession  *int   `json:"minTabsPerSession,omitempty"`
+	CloseEmptySessions *bool  `json:"closeEmptySessions,omitempty"`
+}
+
+type BrowserToolOutput struct {
+	Action string `json:"action"`
+	Result any    `json:"result"`
+}
+
+func (r *Registry) registerCamofox(server *mcp.Server) {
 	if r.Camofox == nil {
 		return
 	}
-	read := func(name, title, description string) mcp.ToolSpec {
-		return mcp.ToolSpec{Name: name, Title: title, Description: description, ReadOnly: true, OpenWorld: true, InputSchemaTransform: stripNullableSchema, OutputSchemaTransform: stripNullableSchema}
-	}
-	write := func(name, title, description string) mcp.ToolSpec {
-		return mcp.ToolSpec{Name: name, Title: title, Description: description, OpenWorld: true, InputSchemaTransform: stripNullableSchema, OutputSchemaTransform: stripNullableSchema}
-	}
-	destructive := func(name, title, description string) mcp.ToolSpec {
-		return mcp.ToolSpec{Name: name, Title: title, Description: description, Destructive: true, OpenWorld: true, InputSchemaTransform: stripNullableSchema, OutputSchemaTransform: stripNullableSchema}
-	}
-
-	addVirtualCapability(r, read("browser_status", "Inspect browser status", "Read both passive server status and active health, including browser connectivity, session/tab counts, failures, and memory."), r.Camofox.browserStatus)
-	addVirtualCapability(r, read("browser_openapi", "Read CamoFox OpenAPI", "Read the OpenAPI document shipped by the jo-inc CamoFox server. Use this to inspect server-version route/schema drift; plugin-mounted routes are not included upstream."), r.Camofox.openAPI)
-
-	addVirtualCapability(r, write("browser_start", "Start browser", "Ensure the Camoufox process is running. This operation is idempotent and does not close existing sessions."), r.Camofox.start)
-	addVirtualCapability(r, destructive("browser_stop", "Stop browser", "Stop Camoufox and close all active sessions. Requires CODEFORGE_CAMOFOX_ADMIN_KEY matching jo-inc CAMOFOX_ADMIN_KEY."), r.Camofox.stop)
-
-	addVirtualCapability(r, read("browser_tabs", "List browser tabs", "List tabs owned by the configured CamoFox user without changing browser state."), r.Camofox.listTabs)
-	addVirtualCapability(r, write("browser_tab_create", "Create browser tab", "Create a tab in the configured session, optionally navigate immediately, and optionally enable tracing on first session creation."), r.Camofox.createTab)
-
-	navigateSpec := write("browser_navigate", "Navigate browser history", "Navigate a tab to a URL or search macro, go back, go forward, or refresh. Use action=goto, back, forward, or refresh.")
-	navigateSpec.InputSchemaTransform = chainSchemaTransforms(stripNullableSchema, enumInputSchema("action", "goto", "back", "forward", "refresh"))
-	addVirtualCapability(r, navigateSpec, r.Camofox.browserNavigate)
-
-	snapshotSpec := read("browser_snapshot", "Read accessible page snapshot", "Read the accessibility snapshot with stable element refs and pagination. Set includeScreenshot=true only when image data is needed because it returns base64 in structured output.")
-	snapshotSpec.InputSchemaTransform = chainSchemaTransforms(stripNullableSchema, snapshotInputSchema)
-	addVirtualCapability(r, snapshotSpec, func(ctx context.Context, input CamofoxSnapshotInput) (CamofoxSnapshotOutput, error) {
-		_, output, err := r.Camofox.snapshot(ctx, input)
-		return output, err
-	})
-	addVirtualCapability(r, read("browser_screenshot", "Capture page screenshot", "Capture the viewport or full scrollable page as PNG. Returns base64 image data; prefer browser_snapshot without screenshots for normal page reasoning."), func(ctx context.Context, input CamofoxScreenshotInput) (CamofoxScreenshotOutput, error) {
-		_, output, err := r.Camofox.screenshot(ctx, input)
-		return output, err
-	})
-
-	actSpec := write("browser_act", "Interact with browser page", "Perform one page interaction: readiness/text/load waits, click, fill or keyboard typing, key press, four-direction scrolling, hover, scroll into view, or viewport resize. Prefer refs from browser_snapshot over CSS selectors.")
-	actSpec.InputSchemaTransform = chainSchemaTransforms(stripNullableSchema, browserActInputSchema)
-	addVirtualCapability(r, actSpec, r.Camofox.browserAct)
-
-	uploadSpec := write("browser_upload", "Attach browser upload files", "Attach one or more container-side files from CAMOFOX_UPLOADS_DIR to a file input or upload trigger. Paths are inside the CamoFox container, not CodeForge host paths.")
-	uploadSpec.InputSchemaTransform = chainSchemaTransforms(stripNullableSchema, uploadInputSchema)
-	addVirtualCapability(r, uploadSpec, r.Camofox.upload)
-
-	linksSpec := read("browser_links", "Inspect page links", "Read page links with jo-inc limit/offset pagination.")
-	linksSpec.InputSchemaTransform = chainSchemaTransforms(stripNullableSchema, linksInputSchema)
-	addVirtualCapability(r, linksSpec, r.Camofox.links)
-	imagesSpec := read("browser_images", "Inspect page images", "Read page image metadata; optionally inline image data up to maxBytes. jo-inc caps limit at 20.")
-	imagesSpec.InputSchemaTransform = chainSchemaTransforms(stripNullableSchema, imagesInputSchema)
-	addVirtualCapability(r, imagesSpec, r.Camofox.images)
-	downloadsSpec := read("browser_downloads", "Inspect captured downloads", "Read captured download metadata; optionally inline base64 data up to maxBytes without clearing captures.")
-	downloadsSpec.InputSchemaTransform = chainSchemaTransforms(stripNullableSchema, downloadsInputSchema)
-	addVirtualCapability(r, downloadsSpec, func(ctx context.Context, input CamofoxDownloadsReadInput) (CamofoxDownloadsOutput, error) {
-		return r.Camofox.downloads(ctx, CamofoxDownloadsInput{CamofoxTabInput: input.CamofoxTabInput, IncludeData: input.IncludeData, MaxBytes: input.MaxBytes})
-	})
-	downloadsConsumeSpec := destructive("browser_downloads_consume", "Consume captured downloads", "Return captured download metadata/data and then clear those captures from the tab.")
-	downloadsConsumeSpec.InputSchemaTransform = chainSchemaTransforms(stripNullableSchema, downloadsInputSchema)
-	addVirtualCapability(r, downloadsConsumeSpec, func(ctx context.Context, input CamofoxDownloadsConsumeInput) (CamofoxDownloadsOutput, error) {
-		return r.Camofox.downloads(ctx, CamofoxDownloadsInput{CamofoxTabInput: input.CamofoxTabInput, IncludeData: input.IncludeData, Consume: true, MaxBytes: input.MaxBytes})
-	})
-	addVirtualCapability(r, read("browser_stats", "Inspect tab statistics", "Read tab group, URL, visited URLs, captured-download count, tool-call count, and current ref count."), r.Camofox.stats)
-	addVirtualCapability(r, write("browser_evaluate", "Evaluate page JavaScript", "Run JavaScript in the current page context. This is a mutation-capable escape hatch; use focused browser capabilities when possible."), r.Camofox.evaluate)
-
-	extractSpec := read("browser_extract", "Extract structured page data", "Extract typed values from snapshot refs using a JSON object schema with x-ref hints. Call browser_snapshot first so refs are available.")
-	extractSpec.InputSchemaTransform = chainSchemaTransforms(stripNullableSchema, extractInputSchema)
-	addVirtualCapability(r, extractSpec, r.Camofox.extract)
-
-	cookiesSpec := write("browser_import_cookies", "Import browser cookies", "Import up to 500 cookies into the configured user session. Uses CODEFORGE_CAMOFOX_API_KEY when set; jo-inc also permits unauthenticated loopback import in non-production when no dedicated key is configured.")
-	cookiesSpec.InputSchemaTransform = chainSchemaTransforms(stripNullableSchema, cookiesInputSchema)
-	addVirtualCapability(r, cookiesSpec, r.Camofox.importCookies)
-
-	closeSpec := destructive("browser_close", "Close browser resources", "Close one tab, all tabs in a group, or the complete configured user session. Use scope=tab, group, or session.")
-	closeSpec.InputSchemaTransform = chainSchemaTransforms(stripNullableSchema, enumInputSchema("scope", "tab", "group", "session"))
-	addVirtualCapability(r, closeSpec, r.Camofox.browserClose)
-
-	addVirtualCapability(r, read("browser_traces", "List browser traces", "List Playwright trace archives for the configured user session."), r.Camofox.listTraces)
-	addVirtualCapability(r, read("browser_trace_download", "Download browser trace", "Download one trace zip as base64 data. Trace archives can be large."), r.Camofox.downloadTrace)
-	addVirtualCapability(r, destructive("browser_trace_delete", "Delete browser trace", "Delete one trace archive by filename."), r.Camofox.deleteTrace)
-
-	addVirtualCapability(r, read("browser_metrics", "Read CamoFox metrics", "Read jo-inc Prometheus text exposition from /metrics. The server must have PROMETHEUS_ENABLED=1."), r.Camofox.metrics)
-	pressurePreviewSpec := read("browser_pressure_preview", "Preview browser pressure cleanup", "Dry-run jo-inc memory-pressure cleanup and report eligible idle tabs without closing anything.")
-	pressurePreviewSpec.InputSchemaTransform = chainSchemaTransforms(stripNullableSchema, pressureInputSchema)
-	addVirtualCapability(r, pressurePreviewSpec, r.Camofox.pressurePreview)
-	pressureCleanupSpec := destructive("browser_pressure_cleanup", "Clean idle browser tabs", "Run jo-inc memory-pressure cleanup and close eligible idle tabs while preserving configured per-session minimums and active operations.")
-	pressureCleanupSpec.InputSchemaTransform = chainSchemaTransforms(stripNullableSchema, pressureInputSchema)
-	addVirtualCapability(r, pressureCleanupSpec, r.Camofox.pressureCleanup)
-
-	addVirtualCapability(r, read("browser_storage_export", "Export browser storage state", "Export cookies/localStorage/IndexedDB for the configured user when the optional jo-inc VNC plugin exposes storage_state."), r.Camofox.exportStorageState)
-	addVirtualCapability(r, destructive("browser_storage_reset", "Reset persisted browser storage", "Destroy the configured user session and remove persisted storage state. Requires the jo-inc persistence plugin."), r.Camofox.resetStorageState)
-	addVirtualCapability(r, read("browser_vnc_status", "Inspect browser VNC status", "Read VNC/noVNC status when the optional jo-inc VNC plugin is enabled."), r.Camofox.vncStatus)
-	addVirtualCapability(r, read("browser_youtube_transcript", "Fetch YouTube transcript", "Fetch a YouTube transcript through jo-inc's default YouTube plugin using preferred language codes."), r.Camofox.youtubeTranscript)
+	readSpec := mcp.ToolSpec{Name: "browser_read", Title: "Read browser state", Description: "Use this to read browser status, tabs, page snapshots and media, extracted data, downloads, traces, metrics, storage, VNC status, or YouTube transcripts. Select the operation with action.", ReadOnly: true, OpenWorld: true, InputSchemaTransform: browserReadInputSchema, OutputSchemaTransform: stripNullableSchema}
+	mcp.AddContentTool(server, readSpec, r.browserRead)
+	actionSpec := mcp.ToolSpec{Name: "browser_action", Title: "Operate browser", Description: "Use this to start the browser, create or navigate tabs, interact with pages, upload files, evaluate JavaScript, or import cookies. Select the operation with action.", OpenWorld: true, InputSchemaTransform: browserActionInputSchema, OutputSchemaTransform: stripNullableSchema}
+	mcp.AddTool(server, actionSpec, r.browserAction)
+	adminSpec := mcp.ToolSpec{Name: "browser_admin", Title: "Administer browser", Description: "Use this to perform destructive browser operations: stop the browser, consume downloads, close resources, delete traces, clean idle tabs, or reset storage. Select the operation with action.", Destructive: true, OpenWorld: true, InputSchemaTransform: browserAdminInputSchema, OutputSchemaTransform: stripNullableSchema}
+	mcp.AddTool(server, adminSpec, r.browserAdmin)
 
 	// jo-inc's deprecated /tabs/open, /navigate, and /snapshot aliases are behaviorally
-	// covered by browser_tab_create, browser_navigate, and browser_snapshot. The deprecated
+	// covered by browser_action and browser_read. The deprecated
 	// /act route is used only for capabilities that have no canonical route (hover,
 	// scroll-into-view, and text/time/load-state waits).
 }
@@ -665,6 +655,48 @@ func snapshotInputSchema(schema *jsonschema.Schema) {
 	if property := schema.Properties["includeScreenshot"]; property != nil {
 		property.Enum = []any{"true", "false"}
 	}
+}
+
+func browserReadInputSchema(schema *jsonschema.Schema) {
+	stripNullableSchema(schema)
+	enumInputSchema("action", "status", "openapi", "tabs", "snapshot", "screenshot", "links", "images", "downloads", "stats", "extract", "traces", "trace_download", "metrics", "pressure_preview", "storage_export", "vnc_status", "youtube_transcript")(schema)
+	snapshotInputSchema(schema)
+	linksInputSchema(schema)
+	imagesInputSchema(schema)
+	downloadsInputSchema(schema)
+	pressureInputSchema(schema)
+	extractInputSchema(schema)
+	for _, action := range []string{"snapshot", "screenshot", "links", "images", "downloads", "stats", "extract"} {
+		appendConditional(schema, action, &jsonschema.Schema{Required: []string{"tabId"}})
+	}
+	appendConditional(schema, "extract", &jsonschema.Schema{Required: []string{"schema"}})
+	appendConditional(schema, "trace_download", &jsonschema.Schema{Required: []string{"filename"}})
+	appendConditional(schema, "youtube_transcript", &jsonschema.Schema{Required: []string{"url"}})
+}
+
+func browserActionInputSchema(schema *jsonschema.Schema) {
+	stripNullableSchema(schema)
+	browserActInputSchema(schema)
+	enumInputSchema("action", "start", "tab_create", "goto", "back", "forward", "refresh", "wait_ready", "wait_for", "click", "type", "press", "scroll", "hover", "scroll_into_view", "viewport", "upload", "evaluate", "import_cookies")(schema)
+	uploadInputSchema(schema)
+	cookiesInputSchema(schema)
+	for _, action := range []string{"goto", "back", "forward", "refresh", "wait_ready", "wait_for", "click", "type", "press", "scroll", "hover", "scroll_into_view", "viewport", "upload", "evaluate"} {
+		appendConditional(schema, action, &jsonschema.Schema{Required: []string{"tabId"}})
+	}
+	appendConditional(schema, "upload", &jsonschema.Schema{Required: []string{"paths"}})
+	appendConditional(schema, "evaluate", &jsonschema.Schema{Required: []string{"expression"}})
+	appendConditional(schema, "import_cookies", &jsonschema.Schema{Required: []string{"cookies"}})
+}
+
+func browserAdminInputSchema(schema *jsonschema.Schema) {
+	stripNullableSchema(schema)
+	enumInputSchema("action", "stop", "downloads_consume", "close", "trace_delete", "pressure_cleanup", "storage_reset")(schema)
+	enumInputSchema("scope", "tab", "group", "session")(schema)
+	downloadsInputSchema(schema)
+	pressureInputSchema(schema)
+	appendConditional(schema, "downloads_consume", &jsonschema.Schema{Required: []string{"tabId"}})
+	appendConditional(schema, "close", &jsonschema.Schema{Required: []string{"scope"}})
+	appendConditional(schema, "trace_delete", &jsonschema.Schema{Required: []string{"filename"}})
 }
 
 func browserActInputSchema(schema *jsonschema.Schema) {
@@ -765,6 +797,143 @@ func resolveLocalSchema(root, schema *jsonschema.Schema) *jsonschema.Schema {
 		return root.Defs[strings.TrimPrefix(schema.Ref, prefix)]
 	}
 	return schema
+}
+
+func (r *Registry) browserRead(ctx context.Context, in BrowserReadInput) (*sdkmcp.CallToolResult, BrowserToolOutput, error) {
+	output := func(value any, err error) (*sdkmcp.CallToolResult, BrowserToolOutput, error) {
+		return nil, BrowserToolOutput{Action: in.Action, Result: value}, err
+	}
+	tab := CamofoxTabInput{TabID: in.TabID}
+	switch in.Action {
+	case "status":
+		value, err := r.Camofox.browserStatus(ctx, NoInput{})
+		return output(value, err)
+	case "openapi":
+		value, err := r.Camofox.openAPI(ctx, NoInput{})
+		return output(value, err)
+	case "tabs":
+		value, err := r.Camofox.listTabs(ctx, NoInput{})
+		return output(value, err)
+	case "snapshot":
+		content, value, err := r.Camofox.snapshot(ctx, CamofoxSnapshotInput{CamofoxTabInput: tab, Format: in.Format, Offset: in.Offset, IncludeScreenshot: in.IncludeScreenshot})
+		return content, BrowserToolOutput{Action: in.Action, Result: value}, err
+	case "screenshot":
+		content, value, err := r.Camofox.screenshot(ctx, CamofoxScreenshotInput{CamofoxTabInput: tab, FullPage: in.FullPage})
+		return content, BrowserToolOutput{Action: in.Action, Result: value}, err
+	case "links":
+		value, err := r.Camofox.links(ctx, CamofoxLinksInput{CamofoxTabInput: tab, Limit: in.Limit, Offset: in.Offset})
+		return output(value, err)
+	case "images":
+		value, err := r.Camofox.images(ctx, CamofoxImagesInput{CamofoxTabInput: tab, IncludeData: in.IncludeData, MaxBytes: in.MaxBytes, Limit: in.Limit})
+		return output(value, err)
+	case "downloads":
+		value, err := r.Camofox.downloads(ctx, CamofoxDownloadsInput{CamofoxTabInput: tab, IncludeData: in.IncludeData, MaxBytes: in.MaxBytes})
+		return output(value, err)
+	case "stats":
+		value, err := r.Camofox.stats(ctx, tab)
+		return output(value, err)
+	case "extract":
+		if in.Schema == nil {
+			return output(nil, fmt.Errorf("schema is required for action=extract"))
+		}
+		value, err := r.Camofox.extract(ctx, CamofoxExtractInput{CamofoxTabInput: tab, Schema: *in.Schema})
+		return output(value, err)
+	case "traces":
+		value, err := r.Camofox.listTraces(ctx, NoInput{})
+		return output(value, err)
+	case "trace_download":
+		value, err := r.Camofox.downloadTrace(ctx, CamofoxTraceInput{Filename: in.Filename})
+		return output(value, err)
+	case "metrics":
+		value, err := r.Camofox.metrics(ctx, NoInput{})
+		return output(value, err)
+	case "pressure_preview":
+		value, err := r.Camofox.pressurePreview(ctx, CamofoxPressureInput{MinIdleMS: in.MinIdleMS, MaxTabsToClose: in.MaxTabsToClose, MinTabsPerSession: in.MinTabsPerSession, CloseEmptySessions: in.CloseEmptySessions})
+		return output(value, err)
+	case "storage_export":
+		value, err := r.Camofox.exportStorageState(ctx, NoInput{})
+		return output(value, err)
+	case "vnc_status":
+		value, err := r.Camofox.vncStatus(ctx, NoInput{})
+		return output(value, err)
+	case "youtube_transcript":
+		value, err := r.Camofox.youtubeTranscript(ctx, CamofoxYouTubeTranscriptInput{URL: in.URL, Languages: in.Languages})
+		return output(value, err)
+	default:
+		return output(nil, fmt.Errorf("unsupported browser_read action %q", in.Action))
+	}
+}
+
+func (r *Registry) browserAction(ctx context.Context, in BrowserActionInput) (BrowserToolOutput, error) {
+	if err := r.requireBuildMode(ctx, in.CWD, "browser_action action="+in.Action); err != nil {
+		return BrowserToolOutput{}, err
+	}
+	output := func(value any, err error) (BrowserToolOutput, error) {
+		return BrowserToolOutput{Action: in.Action, Result: value}, err
+	}
+	tab := CamofoxTabInput{TabID: in.TabID}
+	switch in.Action {
+	case "start":
+		value, err := r.Camofox.start(ctx, NoInput{})
+		return output(value, err)
+	case "tab_create":
+		value, err := r.Camofox.createTab(ctx, CamofoxCreateTabInput{SessionKey: in.SessionKey, ListItemID: in.ListItemID, URL: in.URL, Trace: in.Trace})
+		return output(value, err)
+	case "goto", "back", "forward", "refresh":
+		value, err := r.Camofox.browserNavigate(ctx, BrowserNavigateInput{Action: in.Action, TabID: in.TabID, URL: in.URL, Macro: in.Macro, Query: in.Query, SessionKey: in.SessionKey, ListItemID: in.ListItemID})
+		return output(value, err)
+	case "wait_ready", "wait_for", "click", "type", "press", "scroll", "hover", "scroll_into_view", "viewport":
+		value, err := r.Camofox.browserAct(ctx, BrowserActInput{
+			Action: in.Action, TabID: in.TabID, Ref: in.Ref, Selector: in.Selector, Text: in.Text,
+			Submit: in.Submit, PressEnter: in.PressEnter, Mode: in.Mode, Delay: in.Delay,
+			Key: in.Key, Direction: in.Direction, Amount: in.Amount, Timeout: in.Timeout,
+			WaitForNetwork: in.WaitForNetwork, DismissConsent: in.DismissConsent, TimeMS: in.TimeMS,
+			LoadState: in.LoadState, DoubleClick: in.DoubleClick, Width: in.Width, Height: in.Height,
+		})
+		return output(value, err)
+	case "upload":
+		value, err := r.Camofox.upload(ctx, CamofoxUploadInput{CamofoxTabInput: tab, Paths: in.Paths, Ref: in.Ref, Selector: in.Selector, Timeout: in.Timeout})
+		return output(value, err)
+	case "evaluate":
+		value, err := r.Camofox.evaluate(ctx, CamofoxEvaluateInput{CamofoxTabInput: tab, Expression: in.Expression})
+		return output(value, err)
+	case "import_cookies":
+		value, err := r.Camofox.importCookies(ctx, CamofoxImportCookiesInput{Cookies: in.Cookies})
+		return output(value, err)
+	default:
+		return output(nil, fmt.Errorf("unsupported browser_action action %q", in.Action))
+	}
+}
+
+func (r *Registry) browserAdmin(ctx context.Context, in BrowserAdminInput) (BrowserToolOutput, error) {
+	if err := r.requireBuildMode(ctx, in.CWD, "browser_admin action="+in.Action); err != nil {
+		return BrowserToolOutput{}, err
+	}
+	output := func(value any, err error) (BrowserToolOutput, error) {
+		return BrowserToolOutput{Action: in.Action, Result: value}, err
+	}
+	switch in.Action {
+	case "stop":
+		value, err := r.Camofox.stop(ctx, NoInput{})
+		return output(value, err)
+	case "downloads_consume":
+		value, err := r.Camofox.downloads(ctx, CamofoxDownloadsInput{CamofoxTabInput: CamofoxTabInput{TabID: in.TabID}, IncludeData: in.IncludeData, Consume: true, MaxBytes: in.MaxBytes})
+		return output(value, err)
+	case "close":
+		value, err := r.Camofox.browserClose(ctx, BrowserCloseInput{Scope: in.Scope, TabID: in.TabID, ListItemID: in.ListItemID})
+		return output(value, err)
+	case "trace_delete":
+		value, err := r.Camofox.deleteTrace(ctx, CamofoxTraceInput{Filename: in.Filename})
+		return output(value, err)
+	case "pressure_cleanup":
+		value, err := r.Camofox.pressureCleanup(ctx, CamofoxPressureInput{MinIdleMS: in.MinIdleMS, MaxTabsToClose: in.MaxTabsToClose, MinTabsPerSession: in.MinTabsPerSession, CloseEmptySessions: in.CloseEmptySessions})
+		return output(value, err)
+	case "storage_reset":
+		value, err := r.Camofox.resetStorageState(ctx, NoInput{})
+		return output(value, err)
+	default:
+		return output(nil, fmt.Errorf("unsupported browser_admin action %q", in.Action))
+	}
 }
 
 func (c *CamofoxClient) browserStatus(ctx context.Context, _ NoInput) (BrowserStatusOutput, error) {
