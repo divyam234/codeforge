@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/divyam234/codeforge/internal/lsp"
+	proc "github.com/divyam234/codeforge/internal/process"
 )
 
 type AstPreviewInput struct {
@@ -68,21 +69,28 @@ type LSPInspectInput struct {
 }
 
 type JobStatusInput struct {
-	Action string `json:"action" jsonschema:"Read-only job action: poll or list."`
-	ID     string `json:"id,omitempty" jsonschema:"Job/session ID returned by bash or job_control start; required for poll."`
-	Cursor int64  `json:"cursor,omitempty" jsonschema:"Output cursor for poll. Defaults to zero."`
+	Action         string `json:"action" jsonschema:"Read-only job action: poll, list, or wait."`
+	ID             string `json:"id,omitempty" jsonschema:"Retained process session ID or stable name; required for poll and wait."`
+	Cursor         int64  `json:"cursor,omitempty" jsonschema:"Output cursor for poll/wait. Defaults to zero."`
+	For            string `json:"for,omitempty" jsonschema:"Wait condition: ready, exit, or pattern. Defaults to exit."`
+	Pattern        string `json:"pattern,omitempty" jsonschema:"Regular expression required when for=pattern."`
+	TimeoutSeconds int    `json:"timeout_seconds,omitempty" jsonschema:"Wait timeout in seconds. Defaults to 30, maximum 3600."`
 }
 
 type JobControlInput struct {
 	CWDInput
-	Action         string            `json:"action" jsonschema:"Job mutation: start, write, cancel, or forget."`
-	ID             string            `json:"id,omitempty" jsonschema:"Job/session ID; required for write, cancel, and forget."`
-	Command        string            `json:"command,omitempty"`
-	Argv           []string          `json:"argv,omitempty"`
-	Environment    map[string]string `json:"environment,omitempty"`
-	TimeoutSeconds int               `json:"timeout_seconds,omitempty"`
-	Input          string            `json:"input,omitempty"`
-	CloseAfter     bool              `json:"close_after,omitempty"`
+	Action         string               `json:"action" jsonschema:"Job mutation: start, write, signal, restart, cancel, or forget."`
+	ID             string               `json:"id,omitempty" jsonschema:"Retained process session ID or stable name; required except for start."`
+	Name           string               `json:"name,omitempty" jsonschema:"Optional stable name for action=start, unique until the process is forgotten."`
+	Command        string               `json:"command,omitempty"`
+	Argv           []string             `json:"argv,omitempty"`
+	Environment    map[string]string    `json:"environment,omitempty"`
+	TimeoutSeconds int                  `json:"timeout_seconds,omitempty"`
+	Ready          *proc.ReadyCondition `json:"ready,omitempty" jsonschema:"Optional log/port readiness conditions for action=start."`
+	Restart        string               `json:"restart,omitempty" jsonschema:"Automatic restart policy for action=start: no, on-failure, or always."`
+	Input          string               `json:"input,omitempty"`
+	CloseAfter     bool                 `json:"close_after,omitempty"`
+	Signal         string               `json:"signal,omitempty" jsonschema:"Process-tree signal for action=signal: SIGINT, SIGTERM, SIGHUP, SIGQUIT, or SIGKILL."`
 }
 
 func (r *Registry) astPreview(ctx context.Context, input AstPreviewInput) (AstEditOutput, error) {
@@ -128,13 +136,17 @@ func (r *Registry) lspInspect(ctx context.Context, input LSPInspectInput) (lsp.R
 }
 
 func (r *Registry) jobStatus(ctx context.Context, input JobStatusInput) (JobOutput, error) {
-	return r.job(ctx, JobInput{Action: strings.ToLower(input.Action), ID: input.ID, Cursor: input.Cursor})
+	return r.job(ctx, JobInput{
+		Action: strings.ToLower(input.Action), ID: input.ID, Cursor: input.Cursor,
+		For: input.For, Pattern: input.Pattern, TimeoutSeconds: input.TimeoutSeconds,
+	})
 }
 
 func (r *Registry) jobControl(ctx context.Context, input JobControlInput) (JobOutput, error) {
 	return r.job(ctx, JobInput{
-		CWDInput: input.CWDInput, Action: strings.ToLower(input.Action), ID: input.ID,
+		CWDInput: input.CWDInput, Action: strings.ToLower(input.Action), ID: input.ID, Name: input.Name,
 		Command: input.Command, Argv: input.Argv, Environment: input.Environment,
-		TimeoutSeconds: input.TimeoutSeconds, Input: input.Input, CloseAfter: input.CloseAfter,
+		TimeoutSeconds: input.TimeoutSeconds, Ready: input.Ready, Restart: input.Restart,
+		Input: input.Input, CloseAfter: input.CloseAfter, Signal: input.Signal,
 	})
 }

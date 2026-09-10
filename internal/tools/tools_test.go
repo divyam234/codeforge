@@ -103,12 +103,16 @@ func callEnvelope(t *testing.T, session *sdkmcp.ClientSession, name string, args
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	result, err := session.CallTool(ctx, &sdkmcp.CallToolParams{Name: name, Arguments: args})
+	actualName, actualArgs, virtual := routeTestTool(t, name, args)
+	result, err := session.CallTool(ctx, &sdkmcp.CallToolParams{Name: actualName, Arguments: actualArgs})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if result.IsError {
 		t.Fatalf("tool %s failed: %#v", name, result.Content)
+	}
+	if virtual {
+		unwrapVirtualTestResult(t, name, result)
 	}
 	return result
 }
@@ -117,7 +121,8 @@ func callError(t *testing.T, session *sdkmcp.ClientSession, name string, args ma
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	result, err := session.CallTool(ctx, &sdkmcp.CallToolParams{Name: name, Arguments: args})
+	actualName, actualArgs, _ := routeTestTool(t, name, args)
+	result, err := session.CallTool(ctx, &sdkmcp.CallToolParams{Name: actualName, Arguments: actualArgs})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,6 +130,43 @@ func callError(t *testing.T, session *sdkmcp.ClientSession, name string, args ma
 		t.Fatalf("tool %s unexpectedly succeeded: %#v", name, result.StructuredContent)
 	}
 	return result
+}
+
+func routeTestTool(t *testing.T, name string, args map[string]any) (string, map[string]any, bool) {
+	t.Helper()
+	for _, candidate := range []string{"doctor", "ast_grep", "ast_preview", "plan_draft", "plan_status", "todo_view", "lsp_inspect"} {
+		if name == candidate {
+			return "read", map[string]any{"path": "cf://" + name, "arguments": args}, true
+		}
+	}
+	for _, candidate := range []string{"ast_rewrite", "plan_control", "todo_update"} {
+		if name == candidate {
+			content, err := json.Marshal(args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return "write", map[string]any{"path": "cf://" + name, "content": string(content)}, true
+		}
+	}
+	return name, args, false
+}
+
+func unwrapVirtualTestResult(t *testing.T, name string, result *sdkmcp.CallToolResult) {
+	t.Helper()
+	envelope, ok := result.StructuredContent.(map[string]any)
+	if !ok || envelope["status"] != "ok" {
+		t.Fatalf("virtual tool %s returned invalid outer envelope: %#v", name, result.StructuredContent)
+	}
+	outer, ok := envelope["result"].(map[string]any)
+	if !ok {
+		t.Fatalf("virtual tool %s returned invalid read/write result: %#v", name, envelope["result"])
+	}
+	capability, ok := outer["capability_result"].(map[string]any)
+	if !ok {
+		t.Fatalf("virtual tool %s returned no capability result: %#v", name, outer)
+	}
+	envelope["result"] = capability["result"]
+	result.StructuredContent = envelope
 }
 
 func TestRegisterExposesCompactHarnessTools(t *testing.T) {
@@ -143,7 +185,7 @@ func TestRegisterExposesCompactHarnessTools(t *testing.T) {
 			t.Fatalf("tool %s lacks typed schemas", tool.Name)
 		}
 	}
-	want := []string{"workspace", "doctor", "instructions", "read", "publish_image", "write", "edit", "find", "search", "ast_grep", "ast_preview", "ast_rewrite", "plan_draft", "plan_status", "plan_control", "todo_view", "todo_update", "lsp_inspect", "bash", "job_status", "job_control"}
+	want := []string{"workspace", "instructions", "read", "publish_image", "write", "edit", "find", "search", "bash", "job_status", "job_control"}
 	if len(listed.Tools) != len(want) {
 		t.Fatalf("tool count = %d, want %d: %#v", len(listed.Tools), len(want), names)
 	}
@@ -152,9 +194,9 @@ func TestRegisterExposesCompactHarnessTools(t *testing.T) {
 			t.Fatalf("tool %s missing", name)
 		}
 	}
-	for _, removed := range []string{"project_list", "project_create", "project_select", "plan_list", "file_read", "command_run", "process_start", "ast_edit", "plan", "todo", "lsp", "job"} {
+	for _, removed := range []string{"project_list", "project_create", "project_select", "plan_list", "file_read", "command_run", "process_start", "ast_edit", "plan", "todo", "lsp", "job", "doctor", "ast_grep", "ast_preview", "ast_rewrite", "plan_draft", "plan_status", "plan_control", "todo_view", "todo_update", "lsp_inspect"} {
 		if names[removed] {
-			t.Fatalf("removed tool %s is still registered", removed)
+			t.Fatalf("virtualized/removed tool %s is still registered", removed)
 		}
 	}
 }
@@ -176,24 +218,14 @@ func TestToolAnnotationsMatchHarnessCapabilities(t *testing.T) {
 	}
 	expected := map[string]expectedAnnotations{
 		"workspace":     {readOnly: true, idempotent: true, openWorld: true},
-		"doctor":        {readOnly: true, idempotent: true, openWorld: true},
 		"instructions":  {readOnly: true, idempotent: true, openWorld: true},
 		"read":          {readOnly: true, idempotent: true, openWorld: true},
 		"publish_image": {readOnly: true, idempotent: true, openWorld: true},
 		"find":          {readOnly: true, idempotent: true, openWorld: true},
 		"search":        {readOnly: true, idempotent: true, openWorld: true},
-		"ast_grep":      {readOnly: true, idempotent: true, openWorld: true},
-		"ast_preview":   {readOnly: true, idempotent: true, openWorld: true},
-		"plan_draft":    {readOnly: true, idempotent: true, openWorld: true},
-		"plan_status":   {readOnly: true, idempotent: true, openWorld: true},
-		"todo_view":     {readOnly: true, idempotent: true, openWorld: true},
-		"lsp_inspect":   {readOnly: true, idempotent: true, openWorld: true},
 		"job_status":    {readOnly: true, idempotent: true, openWorld: true},
 		"write":         {openWorld: true},
 		"edit":          {openWorld: true},
-		"ast_rewrite":   {openWorld: true},
-		"plan_control":  {openWorld: true},
-		"todo_update":   {openWorld: true},
 		"bash":          {openWorld: true},
 		"job_control":   {openWorld: true},
 	}
@@ -966,6 +998,45 @@ func TestBashCWDAndJobLifecycle(t *testing.T) {
 	cancelled := call(t, session, "job_control", map[string]any{"action": "start", "cwd": "one", "command": "sleep 5"}).StructuredContent.(map[string]any)
 	cancelID := cancelled["started"].(map[string]any)["session_id"].(string)
 	call(t, session, "job_control", map[string]any{"action": "cancel", "id": cancelID})
+}
+
+func TestJobSupervisionPublicContract(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX process signaling")
+	}
+	registry, root := testRegistry(t)
+	if err := os.Mkdir(filepath.Join(root, "svc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	session := connectRegistry(t, registry)
+
+	started := call(t, session, "job_control", map[string]any{
+		"action": "start", "cwd": "svc", "name": "web", "command": "printf ready; sleep 5",
+		"ready": map[string]any{"log": "ready", "timeout_seconds": 2}, "restart": "no",
+	}).StructuredContent.(map[string]any)
+	start := started["started"].(map[string]any)
+	if start["name"] != "web" || start["ready"] != true {
+		t.Fatalf("unexpected supervised start: %#v", start)
+	}
+
+	waited := call(t, session, "job_status", map[string]any{"action": "wait", "id": "web", "for": "ready", "timeout_seconds": 2}).StructuredContent.(map[string]any)
+	waitResult := waited["wait"].(map[string]any)
+	if waitResult["satisfied"] != true {
+		t.Fatalf("readiness wait not satisfied: %#v", waitResult)
+	}
+
+	restarted := call(t, session, "job_control", map[string]any{"action": "restart", "id": "web"}).StructuredContent.(map[string]any)
+	if restarted["started"].(map[string]any)["name"] != "web" {
+		t.Fatalf("restart lost stable name: %#v", restarted)
+	}
+	call(t, session, "job_control", map[string]any{"action": "signal", "id": "web", "signal": "SIGTERM"})
+	exited := call(t, session, "job_status", map[string]any{"action": "wait", "id": "web", "for": "exit", "timeout_seconds": 2}).StructuredContent.(map[string]any)
+	if exited["wait"].(map[string]any)["satisfied"] != true {
+		t.Fatalf("exit wait not satisfied: %#v", exited)
+	}
+	call(t, session, "job_control", map[string]any{"action": "forget", "id": "web"})
+
+	callError(t, session, "job_status", map[string]any{"action": "wait", "id": "missing", "for": "pattern"})
 }
 
 func hashlineFor(t *testing.T, content, needle string) (int, string) {

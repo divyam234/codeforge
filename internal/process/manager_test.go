@@ -1,6 +1,8 @@
 package process
 
 import (
+	"context"
+	"net"
 	"os"
 	"os/exec"
 	"runtime"
@@ -192,5 +194,91 @@ func TestRejectsNegativeTimingAndInvalidEnvironment(t *testing.T) {
 	}
 	if _, err := m.Start(StartRequest{Command: "true", Environment: map[string]string{"BAD-NAME": "x"}}); err == nil {
 		t.Fatal("expected invalid environment name rejection")
+	}
+}
+
+func TestNamedProcessReadinessWaitSignalAndRestart(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX process signaling")
+	}
+	m := newTestManager(t, "unrestricted", 1<<20)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	port := listener.Addr().(*net.TCPAddr).Port
+
+	started, err := m.Start(StartRequest{
+		Name: "web", Command: "printf ready; sleep 5", TimeoutSeconds: 10,
+		Ready: &ReadyCondition{Log: "ready", Port: port, TimeoutSeconds: 2},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if started.Name != "web" || !started.Ready || started.Restart != "no" {
+		t.Fatalf("unexpected named readiness result: %+v", started)
+	}
+	if _, err := m.Start(StartRequest{Name: "web", Command: "sleep 1"}); err == nil {
+		t.Fatal("expected duplicate retained process name rejection")
+	}
+	poll, err := m.Poll("web", 0)
+	if err != nil || poll.SessionID != started.SessionID || !poll.Ready || poll.Generation != 1 {
+		t.Fatalf("poll by name = %+v, %v", poll, err)
+	}
+	waited, err := m.Wait(context.Background(), "web", "pattern", "ready", 0, time.Second)
+	if err != nil || !waited.Satisfied || waited.Poll.SessionID != started.SessionID {
+		t.Fatalf("pattern wait = %+v, %v", waited, err)
+	}
+
+	restarted, err := m.Restart("web")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restarted.SessionID == started.SessionID || restarted.Name != "web" || !restarted.Ready {
+		t.Fatalf("restart result = %+v", restarted)
+	}
+	if err := m.Signal("web", "SIGTERM"); err != nil {
+		t.Fatal(err)
+	}
+	exited, err := m.Wait(context.Background(), "web", "exit", "", 0, time.Second)
+	if err != nil || !exited.Satisfied || exited.Poll.Status == "running" {
+		t.Fatalf("exit wait after signal = %+v, %v", exited, err)
+	}
+}
+
+func TestAutomaticRestartPolicyIncrementsGeneration(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX command")
+	}
+	m := newTestManager(t, "unrestricted", 1<<20)
+	started, err := m.Start(StartRequest{Name: "flaky", Command: "printf boom; exit 1", Restart: "on-failure", TimeoutSeconds: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if started.Restart != "on-failure" {
+		t.Fatalf("restart policy = %q", started.Restart)
+	}
+	deadline := time.Now().Add(time.Second)
+	var poll PollResult
+	for time.Now().Before(deadline) {
+		poll, err = m.Poll("flaky", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if poll.Generation >= 2 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if poll.Generation < 2 {
+		t.Fatalf("process did not restart: %+v", poll)
+	}
+	if err := m.Cancel("flaky"); err != nil {
+		t.Fatal(err)
+	}
+	final := waitFinished(t, m, "flaky")
+	if final.Status != "cancelled" {
+		t.Fatalf("cancelled auto-restarting process = %+v", final)
 	}
 }

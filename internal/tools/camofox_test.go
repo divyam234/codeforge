@@ -4,15 +4,11 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"io"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 
-	codeforgemcp "github.com/divyam234/codeforge/internal/mcp"
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -189,58 +185,38 @@ func TestNewCamofoxClientRejectsUnsupportedURL(t *testing.T) {
 	}
 }
 
-func TestBrowserAdvertisedSchemasAreFocusedAndTyped(t *testing.T) {
-	server := codeforgemcp.NewServer("test", "1", "", slog.New(slog.NewTextHandler(io.Discard, nil)))
+func TestBrowserVirtualCapabilitiesExposeFocusedSchemas(t *testing.T) {
 	client := newTestCamofoxClient(t, "http://127.0.0.1:9377")
-	(&Registry{Camofox: client}).registerCamofox(server)
+	registry := &Registry{Camofox: client, virtuals: make(map[string]virtualCapability)}
+	registry.registerCamofoxVirtual()
 
-	httpServer := httptest.NewServer(server.HTTPHandler())
-	defer httpServer.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	sdkClient := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "schema-test", Version: "1"}, nil)
-	session, err := sdkClient.Connect(ctx, &sdkmcp.StreamableClientTransport{Endpoint: httpServer.URL + "/mcp"}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer session.Close()
-	listed, err := session.ListTools(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(listed.Tools) != 13 {
-		t.Fatalf("browser tool count = %d, want 13 focused tools", len(listed.Tools))
-	}
-	toolsByName := make(map[string]*sdkmcp.Tool, len(listed.Tools))
-	for _, tool := range listed.Tools {
-		if strings.HasPrefix(tool.Name, "camofox_") || tool.Name == "browser_metrics" {
-			t.Fatalf("unexpected public tool name %q", tool.Name)
-		}
-		toolsByName[tool.Name] = tool
+	if len(registry.virtuals) != 12 {
+		t.Fatalf("browser virtual capability count = %d, want 12", len(registry.virtuals))
 	}
 	for _, name := range []string{
 		"browser_status", "browser_control", "browser_tabs", "browser_navigate", "browser_snapshot",
-		"browser_act", "browser_inspect", "browser_screenshot", "browser_evaluate", "browser_extract",
+		"browser_act", "browser_inspect", "browser_evaluate", "browser_extract",
 		"browser_import_cookies", "browser_close", "browser_trace",
 	} {
-		if toolsByName[name] == nil {
-			t.Fatalf("missing browser tool %q", name)
+		capability, ok := registry.virtuals[name]
+		if !ok {
+			t.Fatalf("missing browser virtual capability %q", name)
+		}
+		if capability.schema == nil {
+			t.Fatalf("browser virtual capability %q has no input schema", name)
 		}
 	}
 
-	assertSchemaProperties(t, toolsByName["browser_control"].InputSchema, []string{"action"}, []string{"action"})
-	assertSchemaValue(t, toolsByName["browser_control"].InputSchema, []string{"properties", "action", "enum"}, []any{"start", "stop"})
-	assertSchemaProperties(t, toolsByName["browser_tabs"].InputSchema, []string{"action", "sessionKey", "listItemId", "url", "trace"}, []string{"action"})
-	assertSchemaValue(t, toolsByName["browser_navigate"].InputSchema, []string{"properties", "action", "enum"}, []any{"goto", "back", "forward", "refresh"})
-	assertSchemaValue(t, toolsByName["browser_act"].InputSchema, []string{"properties", "action", "enum"}, []any{"wait", "click", "type", "press", "scroll"})
-	assertSchemaValue(t, toolsByName["browser_inspect"].InputSchema, []string{"properties", "kind", "enum"}, []any{"links", "images", "downloads", "stats"})
-	assertSchemaProperties(t, toolsByName["browser_snapshot"].OutputSchema, []string{"status", "summary", "warnings", "truncated", "result"}, []string{"status", "result"})
-	assertSchemaPropertiesAt(t, toolsByName["browser_snapshot"].OutputSchema, []string{"properties", "result"}, []string{"url", "snapshot", "refsCount", "truncated", "totalChars", "hasMore", "nextOffset"}, nil)
-	assertSchemaPropertiesAt(t, toolsByName["browser_screenshot"].OutputSchema, []string{"properties", "result"}, []string{"screenshot"}, nil)
-	assertSchemaProperties(t, toolsByName["browser_import_cookies"].InputSchema, []string{"cookies"}, []string{"cookies"})
-	assertSchemaValue(t, toolsByName["browser_snapshot"].InputSchema, []string{"properties", "format", "enum"}, []any{"text", "json"})
-	assertSchemaValue(t, toolsByName["browser_snapshot"].InputSchema, []string{"properties", "includeScreenshot", "enum"}, []any{"true", "false"})
-	assertSchemaValue(t, toolsByName["browser_import_cookies"].InputSchema, []string{"properties", "cookies", "maxItems"}, float64(500))
+	assertSchemaProperties(t, registry.virtuals["browser_control"].schema, []string{"action"}, []string{"action"})
+	assertSchemaValue(t, registry.virtuals["browser_control"].schema, []string{"properties", "action", "enum"}, []any{"start", "stop"})
+	assertSchemaProperties(t, registry.virtuals["browser_tabs"].schema, []string{"action", "sessionKey", "listItemId", "url", "trace"}, []string{"action"})
+	assertSchemaValue(t, registry.virtuals["browser_navigate"].schema, []string{"properties", "action", "enum"}, []any{"goto", "back", "forward", "refresh"})
+	assertSchemaValue(t, registry.virtuals["browser_act"].schema, []string{"properties", "action", "enum"}, []any{"wait", "click", "type", "press", "scroll"})
+	assertSchemaValue(t, registry.virtuals["browser_inspect"].schema, []string{"properties", "kind", "enum"}, []any{"links", "images", "downloads", "stats"})
+	assertSchemaProperties(t, registry.virtuals["browser_import_cookies"].schema, []string{"cookies"}, []string{"cookies"})
+	assertSchemaValue(t, registry.virtuals["browser_snapshot"].schema, []string{"properties", "format", "enum"}, []any{"text", "json"})
+	assertSchemaValue(t, registry.virtuals["browser_snapshot"].schema, []string{"properties", "includeScreenshot", "enum"}, []any{"true", "false"})
+	assertSchemaValue(t, registry.virtuals["browser_import_cookies"].schema, []string{"properties", "cookies", "maxItems"}, float64(500))
 }
 
 func assertSchemaValue(t *testing.T, schema any, path []string, want any) {

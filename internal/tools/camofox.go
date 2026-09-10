@@ -417,7 +417,7 @@ type BrowserTraceOutput struct {
 	OK     bool                     `json:"ok,omitempty"`
 }
 
-func (r *Registry) registerCamofox(server *mcp.Server) {
+func (r *Registry) registerCamofoxVirtual() {
 	if r.Camofox == nil {
 		return
 	}
@@ -431,50 +431,51 @@ func (r *Registry) registerCamofox(server *mcp.Server) {
 		return mcp.ToolSpec{Name: name, Title: title, Description: description, Destructive: true, OpenWorld: true, InputSchemaTransform: stripNullableSchema, OutputSchemaTransform: stripNullableSchema}
 	}
 
-	mcp.AddTool(server, read("browser_status", "Inspect browser status", "Check whether the browser service is healthy and connected, including active tab/session counts and recent failure state."), r.Camofox.health)
+	addVirtualCapability(r, read("browser_status", "Inspect browser status", "Check whether the browser service is healthy and connected, including active tab/session counts and recent failure state."), r.Camofox.health)
 
 	controlSpec := destructive("browser_control", "Control browser lifecycle", "Start the browser service or stop it and close all active browser sessions. Use action=start or action=stop.")
 	controlSpec.InputSchemaTransform = chainSchemaTransforms(stripNullableSchema, enumInputSchema("action", "start", "stop"))
-	mcp.AddTool(server, controlSpec, r.Camofox.browserControl)
+	addVirtualCapability(r, controlSpec, r.Camofox.browserControl)
 
 	tabsSpec := write("browser_tabs", "Create or list browser tabs", "Create a browser tab, optionally opening a URL, or list all tabs owned by the configured browser session. Use action=create or action=list.")
 	tabsSpec.InputSchemaTransform = chainSchemaTransforms(stripNullableSchema, enumInputSchema("action", "create", "list"))
-	mcp.AddTool(server, tabsSpec, r.Camofox.browserTabs)
+	addVirtualCapability(r, tabsSpec, r.Camofox.browserTabs)
 
 	navigateSpec := write("browser_navigate", "Navigate browser history", "Navigate a tab to a URL or search macro, go back, go forward, or refresh. Use action=goto, back, forward, or refresh.")
 	navigateSpec.InputSchemaTransform = chainSchemaTransforms(stripNullableSchema, enumInputSchema("action", "goto", "back", "forward", "refresh"))
-	mcp.AddTool(server, navigateSpec, r.Camofox.browserNavigate)
+	addVirtualCapability(r, navigateSpec, r.Camofox.browserNavigate)
 
-	snapshotSpec := read("browser_snapshot", "Read accessible page snapshot", "Read the page accessibility snapshot with stable element refs for later interactions. Supports pagination and optional screenshot content.")
+	snapshotSpec := read("browser_snapshot", "Read accessible page snapshot", "Read the page accessibility snapshot with stable element refs for later interactions. Supports pagination. Inline screenshot content is intentionally omitted through cf://; use publish_image for local image inspection.")
 	snapshotSpec.InputSchemaTransform = chainSchemaTransforms(stripNullableSchema, snapshotInputSchema)
-	mcp.AddContentTool(server, snapshotSpec, r.Camofox.snapshot)
+	addVirtualCapability(r, snapshotSpec, func(ctx context.Context, input CamofoxSnapshotInput) (CamofoxSnapshotOutput, error) {
+		_, output, err := r.Camofox.snapshot(ctx, input)
+		return output, err
+	})
 
 	actSpec := write("browser_act", "Interact with browser page", "Perform one page interaction: wait, click, type, press a key, or scroll. Prefer element refs from browser_snapshot over brittle CSS selectors.")
 	actSpec.InputSchemaTransform = chainSchemaTransforms(stripNullableSchema, enumInputSchema("action", "wait", "click", "type", "press", "scroll"), enumInputSchema("direction", "up", "down"))
-	mcp.AddTool(server, actSpec, r.Camofox.browserAct)
+	addVirtualCapability(r, actSpec, r.Camofox.browserAct)
 
 	inspectSpec := read("browser_inspect", "Inspect browser page data", "Inspect links, images, downloads, or tab statistics without changing the page. Use kind=links, images, downloads, or stats.")
 	inspectSpec.InputSchemaTransform = chainSchemaTransforms(stripNullableSchema, enumInputSchema("kind", "links", "images", "downloads", "stats"))
-	mcp.AddTool(server, inspectSpec, r.Camofox.browserInspect)
-
-	mcp.AddContentTool(server, read("browser_screenshot", "Capture browser screenshot", "Capture the current tab as an inline image while preserving the browser server's structured screenshot response."), r.Camofox.screenshot)
-	mcp.AddTool(server, write("browser_evaluate", "Evaluate page JavaScript", "Run a JavaScript expression in the current page context to read state or invoke page APIs. Use only when snapshot-based interaction is insufficient."), r.Camofox.evaluate)
+	addVirtualCapability(r, inspectSpec, r.Camofox.browserInspect)
+	addVirtualCapability(r, write("browser_evaluate", "Evaluate page JavaScript", "Run a JavaScript expression in the current page context to read state or invoke page APIs. Use only when snapshot-based interaction is insufficient."), r.Camofox.evaluate)
 
 	extractSpec := read("browser_extract", "Extract structured page data", "Extract typed values from snapshot refs using a JSON object schema with x-ref hints. Call browser_snapshot first so refs are available.")
 	extractSpec.InputSchemaTransform = chainSchemaTransforms(stripNullableSchema, extractInputSchema)
-	mcp.AddTool(server, extractSpec, r.Camofox.extract)
+	addVirtualCapability(r, extractSpec, r.Camofox.extract)
 
 	cookiesSpec := write("browser_import_cookies", "Import browser cookies", "Import up to 500 cookies into the configured browser session for authenticated browsing.")
 	cookiesSpec.InputSchemaTransform = chainSchemaTransforms(stripNullableSchema, cookiesInputSchema)
-	mcp.AddTool(server, cookiesSpec, r.Camofox.importCookies)
+	addVirtualCapability(r, cookiesSpec, r.Camofox.importCookies)
 
 	closeSpec := destructive("browser_close", "Close browser resources", "Close one tab, all tabs in a group, or the complete configured browser session. Use scope=tab, group, or session.")
 	closeSpec.InputSchemaTransform = chainSchemaTransforms(stripNullableSchema, enumInputSchema("scope", "tab", "group", "session"))
-	mcp.AddTool(server, closeSpec, r.Camofox.browserClose)
+	addVirtualCapability(r, closeSpec, r.Camofox.browserClose)
 
 	traceSpec := destructive("browser_trace", "Manage browser traces", "List, download, or delete Playwright trace archives for the configured browser session. Use action=list, download, or delete.")
 	traceSpec.InputSchemaTransform = chainSchemaTransforms(stripNullableSchema, enumInputSchema("action", "list", "download", "delete"))
-	mcp.AddTool(server, traceSpec, r.Camofox.browserTrace)
+	addVirtualCapability(r, traceSpec, r.Camofox.browserTrace)
 }
 
 func chainSchemaTransforms(transforms ...func(*jsonschema.Schema)) func(*jsonschema.Schema) {

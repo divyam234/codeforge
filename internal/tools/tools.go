@@ -50,6 +50,7 @@ type Registry struct {
 	operationMu   sync.Mutex
 	todoCache     map[string]*todoState
 	workflowCache map[string]*workflowState
+	virtuals      map[string]virtualCapability
 }
 
 type todoScope struct {
@@ -155,26 +156,30 @@ type InstructionFile struct {
 
 type ReadInput struct {
 	CWDInput
-	Path          string `json:"path" jsonschema:"File or directory path relative to cwd. Directories return a bounded tree."`
-	StartLine     int    `json:"start_line,omitempty" jsonschema:"Optional first line, one-based. Use line bounds only for files expected to exceed 500 lines; otherwise omit both bounds to read the entire file once."`
-	EndLine       int    `json:"end_line,omitempty" jsonschema:"Optional last line, inclusive. Use line bounds only for files expected to exceed 500 lines; otherwise omit both bounds to read the entire file once."`
-	Mode          string `json:"mode,omitempty" jsonschema:"File read mode: hashline or plain. Defaults to hashline."`
-	Depth         int    `json:"depth,omitempty" jsonschema:"Directory recursion depth from 0 to 20. Defaults to 2 for directories."`
-	MaxEntries    int    `json:"max_entries,omitempty" jsonschema:"Maximum directory entries to return."`
-	IncludeHidden bool   `json:"include_hidden,omitempty" jsonschema:"Include hidden files except ignored dependency and VCS directories."`
-	Query         string `json:"query,omitempty" jsonschema:"SQLite query when reading a .db/.sqlite file."`
+	Path          string         `json:"path" jsonschema:"File/directory path, HTTP URL, or cf:// virtual capability URI."`
+	StartLine     int            `json:"start_line,omitempty" jsonschema:"Optional first line, one-based. Use line bounds only for files expected to exceed 500 lines; otherwise omit both bounds to read the entire file once."`
+	EndLine       int            `json:"end_line,omitempty" jsonschema:"Optional last line, inclusive. Use line bounds only for files expected to exceed 500 lines; otherwise omit both bounds to read the entire file once."`
+	Mode          string         `json:"mode,omitempty" jsonschema:"File read mode: hashline or plain. Defaults to hashline."`
+	Depth         int            `json:"depth,omitempty" jsonschema:"Directory recursion depth from 0 to 20. Defaults to 2 for directories."`
+	MaxEntries    int            `json:"max_entries,omitempty" jsonschema:"Maximum directory entries to return."`
+	IncludeHidden bool           `json:"include_hidden,omitempty" jsonschema:"Include hidden files except ignored dependency and VCS directories."`
+	Query         string         `json:"query,omitempty" jsonschema:"SQLite query when reading a .db/.sqlite file."`
+	Arguments     map[string]any `json:"arguments,omitempty" jsonschema:"Arguments for executing a read-only cf:// capability. Omit to read that capability's docs/schema."`
 }
 
 type ReadOutput struct {
-	CWD       string                `json:"cwd"`
-	Path      string                `json:"path"`
-	Type      string                `json:"type"`
-	File      *workspace.ReadResult `json:"file,omitempty"`
-	Entries   []workspace.TreeEntry `json:"entries,omitempty"`
-	Content   string                `json:"content,omitempty"`
-	Tables    []string              `json:"tables,omitempty"`
-	Rows      []map[string]any      `json:"rows,omitempty"`
-	Truncated bool                  `json:"truncated,omitempty"`
+	CWD              string                     `json:"cwd"`
+	Path             string                     `json:"path"`
+	Type             string                     `json:"type"`
+	File             *workspace.ReadResult      `json:"file,omitempty"`
+	Entries          []workspace.TreeEntry      `json:"entries,omitempty"`
+	Content          string                     `json:"content,omitempty"`
+	Tables           []string                   `json:"tables,omitempty"`
+	Rows             []map[string]any           `json:"rows,omitempty"`
+	Capabilities     []VirtualCapabilitySummary `json:"capabilities,omitempty"`
+	Capability       *VirtualCapabilityInfo     `json:"capability,omitempty"`
+	CapabilityResult *VirtualCapabilityResult   `json:"capability_result,omitempty"`
+	Truncated        bool                       `json:"truncated,omitempty"`
 }
 
 type PublishImageInput struct {
@@ -199,13 +204,14 @@ type WriteInput struct {
 }
 
 type WriteOutput struct {
-	CWD         string                `json:"cwd"`
-	Type        string                `json:"type"`
-	Result      workspace.WriteResult `json:"result,omitempty"`
-	Archive     map[string]any        `json:"archive,omitempty"`
-	SQLite      map[string]any        `json:"sqlite,omitempty"`
-	OperationID string                `json:"operation_id,omitempty"`
-	Replayed    bool                  `json:"replayed,omitempty"`
+	CWD              string                   `json:"cwd"`
+	Type             string                   `json:"type"`
+	Result           workspace.WriteResult    `json:"result,omitempty"`
+	Archive          map[string]any           `json:"archive,omitempty"`
+	SQLite           map[string]any           `json:"sqlite,omitempty"`
+	CapabilityResult *VirtualCapabilityResult `json:"capability_result,omitempty"`
+	OperationID      string                   `json:"operation_id,omitempty"`
+	Replayed         bool                     `json:"replayed,omitempty"`
 }
 
 type AstGrepInput struct {
@@ -368,24 +374,32 @@ type BashInput struct {
 
 type JobInput struct {
 	CWDInput
-	Action         string            `json:"action" jsonschema:"Job action: start, poll, list, write, cancel, or forget."`
-	ID             string            `json:"id,omitempty" jsonschema:"Job/session ID returned by bash or job_control action=start."`
-	Cursor         int64             `json:"cursor,omitempty"`
-	Command        string            `json:"command,omitempty"`
-	Argv           []string          `json:"argv,omitempty"`
-	Environment    map[string]string `json:"environment,omitempty"`
-	TimeoutSeconds int               `json:"timeout_seconds,omitempty"`
-	Input          string            `json:"input,omitempty"`
-	CloseAfter     bool              `json:"close_after,omitempty"`
+	Action         string               `json:"action" jsonschema:"Job action routed from job_status or job_control."`
+	ID             string               `json:"id,omitempty" jsonschema:"Retained process session ID or stable name."`
+	Name           string               `json:"name,omitempty"`
+	Cursor         int64                `json:"cursor,omitempty"`
+	Command        string               `json:"command,omitempty"`
+	Argv           []string             `json:"argv,omitempty"`
+	Environment    map[string]string    `json:"environment,omitempty"`
+	TimeoutSeconds int                  `json:"timeout_seconds,omitempty"`
+	Ready          *proc.ReadyCondition `json:"ready,omitempty"`
+	Restart        string               `json:"restart,omitempty"`
+	For            string               `json:"for,omitempty"`
+	Pattern        string               `json:"pattern,omitempty"`
+	Input          string               `json:"input,omitempty"`
+	CloseAfter     bool                 `json:"close_after,omitempty"`
+	Signal         string               `json:"signal,omitempty"`
 }
 
 type JobOutput struct {
 	Action    string                `json:"action"`
 	Started   *proc.StartResult     `json:"started,omitempty"`
 	Poll      *proc.PollResult      `json:"poll,omitempty"`
+	Wait      *proc.WaitResult      `json:"wait,omitempty"`
 	Processes []proc.ProcessSummary `json:"processes,omitempty"`
 	Count     int                   `json:"count,omitempty"`
 	Written   int                   `json:"written,omitempty"`
+	Signal    string                `json:"signal,omitempty"`
 	Done      bool                  `json:"done,omitempty"`
 }
 
@@ -433,18 +447,18 @@ type LSPInput struct {
 
 func (r *Registry) Register(server *mcp.Server) {
 	r.MCPServer = server
+	r.virtuals = make(map[string]virtualCapability)
 
 	workspaceSpec := readTool("workspace", "Inspect workspace", "Use this when you need the resolved cwd, workspace boundary, Git state, command/environment policy, or workflow mode. Do not use this to load repository instructions or ordinary source files.")
 	mcp.AddTool(server, workspaceSpec, r.workspaceInfo)
-	mcp.AddTool(server, readTool("doctor", "Inspect harness health", "Use this to diagnose CodeForge, development-tool availability, runtime health, state storage, browser connectivity, and the MCP tool/skill contract in one structured call."), r.doctor)
 	mcp.AddTool(server, readTool("instructions", "Load repository instructions", "Use this to load applicable AGENTS.md files for a cwd in broad-to-specific scope order. Call it when starting substantial work or after changing cwd; do not use this to read ordinary documentation."), r.instructions)
 
-	readSpec := openWorldReadTool("read", "Read path or URL", "Use this when you know the exact file, directory, archive, database, notebook, PDF, or HTTP URL to inspect. For text files expected to be 500 lines or fewer, omit start_line and end_line and read the entire file once; reuse unchanged hashline snapshots instead of rereading.")
+	readSpec := openWorldReadTool("read", "Read path, URL, or virtual capability", "Use this for exact files, directories, archives, databases, notebooks, PDFs, HTTP URLs, and cf:// capability discovery. For text files expected to be 500 lines or fewer, omit start_line and end_line and read the entire file once instead of rereading; read cf:// to list virtual capabilities, cf://<name> for docs/schema, and pass arguments to execute read-only virtual capabilities.")
 	readSpec.InputSchemaTransform = readInputSchema
 	mcp.AddTool(server, readSpec, r.read)
 	mcp.AddContentTool(server, readTool("publish_image", "Show a local image", "Use this to make a PNG, JPEG, WebP, or non-animated GIF available for model inspection. The path may be relative to cwd or an absolute local path."), r.publishImage)
 
-	writeSpec := destructiveLocalTool("write", "Create or replace content", "Use this to create a new file or replace a complete file, archive entry, or SQLite row. Use operation_id when a caller may retry the mutation, and expected_snapshot when replacing stale-sensitive existing content.")
+	writeSpec := destructiveLocalTool("write", "Create content or execute virtual mutations", "Use this to create or replace a complete file, archive entry, or SQLite row, or execute a mutating cf:// capability by writing a JSON args object to its URI. Use operation_id for retry-safe direct content mutations.")
 	writeSpec.InputSchemaTransform = writeInputSchema
 	writeSpec.InvokingStatus, writeSpec.InvokedStatus = "Writing content", "Content written"
 	mcp.AddTool(server, writeSpec, r.write)
@@ -456,54 +470,52 @@ func (r *Registry) Register(server *mcp.Server) {
 	findSpec := readTool("find", "Find paths by glob", "Use this when you know a filename or glob pattern but not the exact location. It uses ripgrep when available, respects ignore files, reports truncation, and should be narrowed instead of paging broad results.")
 	findSpec.InputSchemaTransform = findInputSchema
 	mcp.AddTool(server, findSpec, r.find)
-	searchSpec := readTool("search", "Search text content", "Use this to locate literal or regular-expression matches and receive paths, line numbers, and line hashes. It uses ripgrep when available; narrow the path, glob, or query instead of paging broad results, and use ast_grep for structural syntax.")
+	searchSpec := readTool("search", "Search text content", "Use this to locate literal or regular-expression matches and receive paths, line numbers, and line hashes. It uses ripgrep when available; narrow the path, glob, or query instead of paging broad results, and use cf://ast_grep for structural syntax.")
 	searchSpec.InputSchemaTransform = searchInputSchema
 	mcp.AddTool(server, searchSpec, r.search)
-	astGrepSpec := readTool("ast_grep", "Search code syntax", "Use this when the request depends on code structure rather than plain text, such as locating calls regardless of formatting. It requires ast-grep; use search for ordinary text and find for filenames.")
-	astGrepSpec.InputSchemaTransform = astGrepInputSchema
-	mcp.AddTool(server, astGrepSpec, r.astGrep)
-	astPreviewSpec := readTool("ast_preview", "Preview structural rewrite", "Use this to preview one or more repeated ast-grep rewrites without modifying files. Review the returned rewrite output before calling ast_rewrite, and use edit instead for small anchored changes.")
-	astPreviewSpec.InputSchemaTransform = astPreviewInputSchema
-	astPreviewSpec.InvokingStatus, astPreviewSpec.InvokedStatus = "Previewing structural rewrite", "Rewrite preview ready"
-	mcp.AddTool(server, astPreviewSpec, r.astPreview)
-	astRewriteSpec := destructiveLocalTool("ast_rewrite", "Apply structural rewrite", "Use this to apply repeated ast-grep rewrites after reviewing ast_preview. Provide operation_id when retries are possible, and use edit instead when the change is small and can be anchored precisely.")
-	astRewriteSpec.InputSchemaTransform = astRewriteInputSchema
-	astRewriteSpec.InvokingStatus, astRewriteSpec.InvokedStatus = "Applying structural rewrite", "Structural rewrite applied"
-	mcp.AddTool(server, astRewriteSpec, r.astRewrite)
 
-	planDraftSpec := readTool("plan_draft", "Draft a plan", "Use this to produce a read-only implementation plan from inspected evidence and constraints without changing persisted workflow mode. Use plan_control only when the plan should become an active execution gate.")
-	planDraftSpec.InputSchemaTransform = planDraftInputSchema
-	mcp.AddTool(server, planDraftSpec, r.planDraft)
-	planStatusSpec := readTool("plan_status", "Inspect plan status", "Use this to inspect the current persisted plan/build workflow state, active plan identifier, and plan text without changing anything. Use plan_control for start, revise, approve, build, or reset transitions.")
-	planStatusSpec.InputSchemaTransform = planStatusInputSchema
-	mcp.AddTool(server, planStatusSpec, r.planStatus)
-	planControlSpec := destructiveLocalTool("plan_control", "Change plan workflow", "Use this to mutate persisted workflow state with action=start, revise, approve, build, or reset. Supply operation_id when a client retry is possible; use plan_status for inspection and plan_draft for a non-persisted draft.")
-	planControlSpec.InputSchemaTransform = planControlInputSchema
-	planControlSpec.InvokingStatus, planControlSpec.InvokedStatus = "Updating plan workflow", "Plan workflow updated"
-	mcp.AddTool(server, planControlSpec, r.planControl)
-	mcp.AddTool(server, readTool("todo_view", "Inspect execution tasks", "Use this to read persisted multi-step execution tasks for the current repository without changing their status or contents. Use todo_update only when a task list or task state must be mutated."), r.todoView)
-	todoUpdateSpec := destructiveLocalTool("todo_update", "Update execution tasks", "Use this to mutate persisted execution tasks with action=set, init, start, done, drop, rm, append, or archive. Supply operation_id for retry-safe updates, and use todo_view for read-only inspection.")
-	todoUpdateSpec.InputSchemaTransform = todoUpdateInputSchema
-	todoUpdateSpec.InvokingStatus, todoUpdateSpec.InvokedStatus = "Updating execution tasks", "Execution tasks updated"
-	mcp.AddTool(server, todoUpdateSpec, r.todoUpdate)
-	lspSpec := readTool("lsp_inspect", "Inspect language tooling", "Use this for detected language tooling, advertised capabilities, and compiler-backed diagnostics. This tool is intentionally read-only; unsupported semantic mutations such as rename are not exposed through this MCP surface.")
-	lspSpec.InputSchemaTransform = lspInspectInputSchema
-	lspSpec.InvokingStatus, lspSpec.InvokedStatus = "Running language diagnostics", "Language diagnostics ready"
-	mcp.AddTool(server, lspSpec, r.lspInspect)
-
-	bashSpec := destructiveLocalTool("bash", "Run a foreground command", "Use this for normal Git, formatter, generator, migration, test, build, and diagnostic commands in cwd. Exactly one of argv or command is required and argv is preferred. Do not use Python, shell redirection, sed, or similar commands for ad hoc file edits; use write, edit, or ast_rewrite instead. If promoted to background, continue with job_status.")
+	bashSpec := destructiveLocalTool("bash", "Run a foreground command", "Use this for normal Git, formatter, generator, migration, test, build, and diagnostic commands in cwd. Exactly one of argv or command is required and argv is preferred. Do not use Python, shell redirection, sed, or similar commands for ad hoc file edits; use write, edit, or cf://ast_rewrite instead. If promoted to background, continue with job_status.")
 	bashSpec.InputSchemaTransform = bashInputSchema
 	bashSpec.InvokingStatus, bashSpec.InvokedStatus = "Running command", "Command finished"
 	mcp.AddTool(server, bashSpec, r.bash)
-	jobStatusSpec := readTool("job_status", "Inspect retained processes", "Use this to list retained processes or poll one process from an output cursor without changing process state. Use job_control to start, write to, cancel, or forget a retained process, and use bash for ordinary finite commands.")
+	jobStatusSpec := readTool("job_status", "Inspect or wait on retained processes", "Use this to list retained processes, poll one by session ID or stable name, or wait for readiness, exit, or an output regex without changing process state. Use job_control for lifecycle mutations and bash for ordinary finite commands.")
 	jobStatusSpec.InputSchemaTransform = jobStatusInputSchema
 	mcp.AddTool(server, jobStatusSpec, r.jobStatus)
-	jobControlSpec := destructiveLocalTool("job_control", "Control retained processes", "Use this only to start a known long-lived retained process, write its stdin, cancel it, or forget completed state. Use job_status for polling/listing and bash for ordinary commands that should finish inline.")
+	jobControlSpec := destructiveLocalTool("job_control", "Control retained processes", "Use this only for long-lived retained processes: start with an optional stable name, readiness checks, and restart policy; write stdin; signal the process tree; restart; cancel; or forget completed state. Use job_status for poll/list/wait and bash for ordinary finite commands.")
 	jobControlSpec.InputSchemaTransform = jobControlInputSchema
 	jobControlSpec.InvokingStatus, jobControlSpec.InvokedStatus = "Managing retained process", "Retained process updated"
 	mcp.AddTool(server, jobControlSpec, r.jobControl)
 
-	// r.registerCamofox(server)
+	doctorSpec := readTool("doctor", "Inspect harness health", "Use this to diagnose CodeForge, development-tool availability, runtime health, state storage, browser connectivity, and the MCP tool/skill contract in one structured call.")
+	addVirtualCapability(r, doctorSpec, r.doctor)
+	astGrepSpec := readTool("ast_grep", "Search code syntax", "Use this when the request depends on code structure rather than plain text, such as locating calls regardless of formatting. It requires ast-grep; use search for ordinary text and find for filenames.")
+	astGrepSpec.InputSchemaTransform = astGrepInputSchema
+	addVirtualCapability(r, astGrepSpec, r.astGrep)
+	astPreviewSpec := readTool("ast_preview", "Preview structural rewrite", "Use this to preview one or more repeated ast-grep rewrites without modifying files. Review the returned rewrite output before executing cf://ast_rewrite, and use edit instead for small anchored changes.")
+	astPreviewSpec.InputSchemaTransform = astPreviewInputSchema
+	addVirtualCapability(r, astPreviewSpec, r.astPreview)
+	astRewriteSpec := destructiveLocalTool("ast_rewrite", "Apply structural rewrite", "Use this to apply repeated ast-grep rewrites after reviewing cf://ast_preview. Provide operation_id when retries are possible, and use edit instead when the change is small and can be anchored precisely.")
+	astRewriteSpec.InputSchemaTransform = astRewriteInputSchema
+	addVirtualCapability(r, astRewriteSpec, r.astRewrite)
+	planDraftSpec := readTool("plan_draft", "Draft a plan", "Use this to produce a read-only implementation plan from inspected evidence and constraints without changing persisted workflow mode. Use cf://plan_control only when the plan should become an active execution gate.")
+	planDraftSpec.InputSchemaTransform = planDraftInputSchema
+	addVirtualCapability(r, planDraftSpec, r.planDraft)
+	planStatusSpec := readTool("plan_status", "Inspect plan status", "Use this to inspect the current persisted plan/build workflow state, active plan identifier, and plan text without changing anything. Use cf://plan_control for workflow transitions.")
+	planStatusSpec.InputSchemaTransform = planStatusInputSchema
+	addVirtualCapability(r, planStatusSpec, r.planStatus)
+	planControlSpec := destructiveLocalTool("plan_control", "Change plan workflow", "Use this to mutate persisted workflow state with action=start, revise, approve, build, or reset. Supply operation_id when a client retry is possible; use cf://plan_status for inspection and cf://plan_draft for a non-persisted draft.")
+	planControlSpec.InputSchemaTransform = planControlInputSchema
+	addVirtualCapability(r, planControlSpec, r.planControl)
+	todoViewSpec := readTool("todo_view", "Inspect execution tasks", "Use this to read persisted multi-step execution tasks for the current repository without changing their status or contents. Use cf://todo_update only when task state must be mutated.")
+	addVirtualCapability(r, todoViewSpec, r.todoView)
+	todoUpdateSpec := destructiveLocalTool("todo_update", "Update execution tasks", "Use this to mutate persisted execution tasks with action=set, init, start, done, drop, rm, append, or archive. Supply operation_id for retry-safe updates, and use cf://todo_view for read-only inspection.")
+	todoUpdateSpec.InputSchemaTransform = todoUpdateInputSchema
+	addVirtualCapability(r, todoUpdateSpec, r.todoUpdate)
+	lspSpec := readTool("lsp_inspect", "Inspect language tooling", "Use this for detected language tooling, advertised capabilities, and compiler-backed diagnostics. This capability is intentionally read-only; unsupported semantic mutations such as rename are not exposed.")
+	lspSpec.InputSchemaTransform = lspInspectInputSchema
+	addVirtualCapability(r, lspSpec, r.lspInspect)
+
+	r.registerCamofoxVirtual()
 }
 
 func (r *Registry) workspaceInfo(ctx context.Context, input CWDInput) (WorkspaceOutput, error) {
@@ -519,7 +531,7 @@ func (r *Registry) workspaceInfo(ctx context.Context, input CWDInput) (Workspace
 		StateDB:           r.stateDB(),
 		DeleteEnabled:     ws.AllowDelete,
 		EditingWorkflow:   "reuse hashline snapshots and batch anchored changes with edit; use write for complete files; do not use ad hoc commands for file edits",
-		CommandWorkflow:   "bash for normal commands; job_control action=start only for servers, watchers, interactive programs, or known long jobs",
+		CommandWorkflow:   "bash for normal commands; job_control action=start only for long-lived retained processes, optionally with stable names/readiness/restart policy; job_status can poll/list/wait",
 	}
 	if r.Processes.Policy() == "allowlist" {
 		value.AllowedCommands = r.Processes.AllowedCommands()
@@ -671,10 +683,16 @@ func (r *Registry) stateDB() string {
 	return r.Store.Path()
 }
 
-func (r *Registry) read(_ context.Context, input ReadInput) (ReadOutput, error) {
+func (r *Registry) read(ctx context.Context, input ReadInput) (ReadOutput, error) {
 	ws, err := r.workspace(input.CWD)
 	if err != nil {
 		return ReadOutput{}, err
+	}
+	if output, handled, err := r.readVirtual(ctx, ws.Root, input); handled {
+		return output, err
+	}
+	if input.Arguments != nil {
+		return ReadOutput{}, errors.New("arguments is only valid with cf:// capability paths")
 	}
 	if isHTTP(input.Path) {
 		content, err := readURL(input.Path)
@@ -793,6 +811,13 @@ func (r *Registry) publishImage(_ context.Context, input PublishImageInput) (*sd
 }
 
 func (r *Registry) write(ctx context.Context, input WriteInput) (WriteOutput, error) {
+	ws, err := r.workspace(input.CWD)
+	if err != nil {
+		return WriteOutput{}, err
+	}
+	if output, handled, err := r.writeVirtual(ctx, ws.Root, input); handled {
+		return output, err
+	}
 	if err := r.requireBuildMode(ctx, input.CWD, "write"); err != nil {
 		return WriteOutput{}, err
 	}
@@ -1532,8 +1557,8 @@ func (r *Registry) job(ctx context.Context, input JobInput) (JobOutput, error) {
 			return JobOutput{}, err
 		}
 		started, err := r.Processes.Start(proc.StartRequest{
-			Command: input.Command, Argv: input.Argv, Environment: input.Environment,
-			TimeoutSeconds: input.TimeoutSeconds, BaseDir: ws.Root,
+			Name: input.Name, Command: input.Command, Argv: input.Argv, Environment: input.Environment,
+			TimeoutSeconds: input.TimeoutSeconds, Ready: input.Ready, Restart: input.Restart, BaseDir: ws.Root,
 		})
 		return JobOutput{Action: "start", Started: &started}, err
 	case "poll":
@@ -1542,6 +1567,10 @@ func (r *Registry) job(ctx context.Context, input JobInput) (JobOutput, error) {
 	case "list":
 		processes := r.Processes.List()
 		return JobOutput{Action: "list", Processes: processes, Count: len(processes)}, nil
+	case "wait":
+		timeout := time.Duration(input.TimeoutSeconds) * time.Second
+		wait, err := r.Processes.Wait(ctx, input.ID, input.For, input.Pattern, input.Cursor, timeout)
+		return JobOutput{Action: "wait", Wait: &wait}, err
 	case "write":
 		if err := r.requireBuildMode(ctx, input.CWD, "job_control action=write"); err != nil {
 			return JobOutput{}, err
@@ -1550,6 +1579,20 @@ func (r *Registry) job(ctx context.Context, input JobInput) (JobOutput, error) {
 			return JobOutput{}, err
 		}
 		return JobOutput{Action: "write", Written: len(input.Input), Done: true}, nil
+	case "signal":
+		if err := r.requireBuildMode(ctx, input.CWD, "job_control action=signal"); err != nil {
+			return JobOutput{}, err
+		}
+		if err := r.Processes.Signal(input.ID, input.Signal); err != nil {
+			return JobOutput{}, err
+		}
+		return JobOutput{Action: "signal", Signal: strings.ToUpper(strings.TrimSpace(input.Signal)), Done: true}, nil
+	case "restart":
+		if err := r.requireBuildMode(ctx, input.CWD, "job_control action=restart"); err != nil {
+			return JobOutput{}, err
+		}
+		started, err := r.Processes.Restart(input.ID)
+		return JobOutput{Action: "restart", Started: &started}, err
 	case "cancel":
 		if err := r.requireBuildMode(ctx, input.CWD, "job_control action=cancel"); err != nil {
 			return JobOutput{}, err
@@ -1559,6 +1602,9 @@ func (r *Registry) job(ctx context.Context, input JobInput) (JobOutput, error) {
 		}
 		return JobOutput{Action: "cancel", Done: true}, nil
 	case "forget":
+		if err := r.requireBuildMode(ctx, input.CWD, "job_control action=forget"); err != nil {
+			return JobOutput{}, err
+		}
 		if err := r.Processes.Forget(input.ID); err != nil {
 			return JobOutput{}, err
 		}
