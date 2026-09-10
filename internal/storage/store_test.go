@@ -21,7 +21,7 @@ func TestOpenInitializesSQLiteStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !ok || version != "1" {
+	if !ok || version != "2" {
 		t.Fatalf("unexpected schema version: %q %v", version, ok)
 	}
 }
@@ -112,5 +112,47 @@ func TestWorkflowPersistsByWorkspace(t *testing.T) {
 	}
 	if !ok || loaded.Mode != "plan" || loaded.Status != "approved" || loaded.PlanID != "plan-1" || loaded.Markdown != "# Plan" || loaded.ApprovedAt.IsZero() || loaded.UpdatedAt.IsZero() {
 		t.Fatalf("unexpected workflow record: %#v ok=%v", loaded, ok)
+	}
+}
+
+func TestOperationResultPersistsAndExpires(t *testing.T) {
+	stateDir := t.TempDir()
+	store, err := Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspace, err := store.TouchWorkspace(context.Background(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := OperationRecord{WorkspaceID: workspace.ID, Tool: "write", OperationID: "op-1", InputHash: "hash", OutputJSON: `{"ok":true}`}
+	if err := store.SaveOperationResult(context.Background(), record, 24*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	loaded, ok, err := reopened.OperationResult(context.Background(), workspace.ID, "write", "op-1", 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ok || loaded.InputHash != "hash" || loaded.OutputJSON != `{"ok":true}` {
+		t.Fatalf("unexpected operation replay record: %#v ok=%v", loaded, ok)
+	}
+
+	expired := record
+	expired.OperationID = "old"
+	expired.CreatedAt = time.Now().Add(-2 * time.Hour)
+	if err := reopened.SaveOperationResult(context.Background(), expired, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := reopened.OperationResult(context.Background(), workspace.ID, "write", "old", time.Hour); err != nil || ok {
+		t.Fatalf("expired replay record ok=%v err=%v", ok, err)
 	}
 }

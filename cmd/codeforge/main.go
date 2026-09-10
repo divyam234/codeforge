@@ -14,6 +14,7 @@ import (
 	"github.com/divyam234/codeforge/internal/mcp"
 	codeforgeoauth "github.com/divyam234/codeforge/internal/oauth"
 	proc "github.com/divyam234/codeforge/internal/process"
+	"github.com/divyam234/codeforge/internal/skills"
 	"github.com/divyam234/codeforge/internal/storage"
 	"github.com/divyam234/codeforge/internal/tools"
 )
@@ -54,6 +55,8 @@ func run() int {
 		cfg.MaxConcurrentProcess,
 		cfg.MaxProcessOutput,
 		cfg.DefaultProcessTimeout,
+		cfg.EnvironmentPolicy,
+		cfg.AllowedEnvironment,
 	)
 	ripgrepPath, _ := exec.LookPath("rg")
 	store, err := storage.Open(cfg.StateDir)
@@ -70,9 +73,17 @@ func run() int {
 	server := mcp.NewServer(
 		"CodeForge",
 		version,
-		"Use CodeForge for workspace-scoped software engineering. For substantial work or cwd changes, call workspace to inspect operational state and instructions to load applicable AGENTS.md files. Use find for unknown paths, search for text, ast_grep for syntax, and read for an exact path. Read small files completely, reuse unchanged content and hashline snapshots, and batch anchored changes with edit. Use write for file creation or complete replacement. Do not use Python or shell commands for ad hoc file edits; reserve bash for Git, formatters, generators, migrations, tests, builds, and diagnostics. Use job only to poll or control retained background work. For risky work use plan start, approve, then build. Validate changes before finishing substantial work.",
+		"Use CodeForge for workspace-scoped software engineering. For substantial work or cwd changes, call workspace to inspect operational and Git state, then instructions to load applicable AGENTS.md files. Use find for unknown paths, search for text, ast_grep for syntax, and read for an exact path. Read small files completely, reuse unchanged hashline snapshots, and batch anchored changes with edit. Use write for file creation or complete replacement. Preview structural rewrites with ast_preview before ast_rewrite. Use plan_draft and plan_status for read-only planning, plan_control for persisted workflow transitions, todo_view/todo_update for execution tracking, lsp_inspect for diagnostics, bash for ordinary finite commands, job_status for polling/listing retained processes, and job_control only for retained process mutations. Validate changes before finishing substantial work.",
 		logger,
 	)
+	if err := server.SetAnnotationProfile(cfg.AnnotationProfile); err != nil {
+		logger.Error("annotation profile error", "error", err)
+		return 2
+	}
+	if err := skills.Register(server, cfg.SkillsDir); err != nil {
+		logger.Error("skills registration error", "error", err)
+		return 2
+	}
 	if !cfg.OAuthEnabled() {
 		server.SetAPIKey(cfg.APIKey)
 	}
@@ -81,6 +92,15 @@ func run() int {
 		MaxTreeEntries: cfg.MaxTreeEntries, AllowDelete: cfg.AllowDelete, Store: store, Processes: processes, ForegroundYield: cfg.ForegroundYield,
 		Camofox: camofox,
 	}).Register(server)
+	server.SetReadinessCheck(func(ctx context.Context) error {
+		if err := store.Ping(ctx); err != nil {
+			return fmt.Errorf("state database: %w", err)
+		}
+		if selfTest := server.SelfTest(); !selfTest.OK {
+			return fmt.Errorf("MCP self-test failed")
+		}
+		return nil
+	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -101,7 +121,7 @@ func run() int {
 		authMode = "api_key"
 	}
 
-	logger.Info("CodeForge starting", "transport", "http", "http_address", cfg.HTTPAddress, "http_auth", authMode, "workspace_root", cfg.WorkspaceRoot, "state_dir", cfg.StateDir, "version", version)
+	logger.Info("CodeForge starting", "transport", "http", "http_address", cfg.HTTPAddress, "http_auth", authMode, "workspace_root", cfg.WorkspaceRoot, "state_dir", cfg.StateDir, "annotation_profile", cfg.AnnotationProfile, "version", version)
 
 	if err := server.RunHTTP(ctx, cfg.HTTPAddress, handler); err != nil && !errors.Is(err, context.Canceled) && ctx.Err() == nil {
 		logger.Error("MCP HTTP server failed", "error", err, "address", cfg.HTTPAddress)

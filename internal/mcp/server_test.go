@@ -88,8 +88,12 @@ func TestTypedToolExposesInputAndOutputSchemas(t *testing.T) {
 		t.Fatalf("unexpected tool error: %#v", result)
 	}
 	content, ok := result.StructuredContent.(map[string]any)
-	if !ok || content["message"] != "hello world" {
-		t.Fatalf("unexpected structured result: %#v", result.StructuredContent)
+	if !ok || content["status"] != "ok" || content["summary"] != "Hello completed" {
+		t.Fatalf("unexpected structured envelope: %#v", result.StructuredContent)
+	}
+	payload, ok := content["result"].(map[string]any)
+	if !ok || payload["message"] != "hello world" {
+		t.Fatalf("unexpected structured result payload: %#v", content["result"])
 	}
 }
 
@@ -122,6 +126,37 @@ func TestSDKLifecycleInfoLogsAreSuppressed(t *testing.T) {
 	if strings.Contains(logs.String(), "server connecting") || strings.Contains(logs.String(), "session initialized") {
 		t.Fatalf("SDK lifecycle logs were not suppressed: %s", logs.String())
 	}
+}
+
+func TestServerDoesNotAdvertiseDeprecatedLoggingCapability(t *testing.T) {
+	session := connectTestClient(t, testServer())
+	init := session.InitializeResult()
+	if init == nil || init.Capabilities == nil {
+		t.Fatalf("missing initialize capabilities: %#v", init)
+	}
+	if init.Capabilities.Logging != nil {
+		t.Fatalf("deprecated logging capability advertised: %#v", init.Capabilities.Logging)
+	}
+}
+
+func TestRegistrationClosesAfterHTTPHandler(t *testing.T) {
+	server := NewServer("test", "1", "", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	_ = server.HTTPHandler()
+
+	if err := AddSkill(server, Skill{
+		URI:         "skill://codeforge/late/SKILL.md",
+		Frontmatter: map[string]any{"name": "late", "description": "late skill"},
+		Files:       []SkillFile{{URI: "skill://codeforge/late/SKILL.md", MIMEType: "text/markdown", Content: []byte("late")}},
+	}); err == nil || !strings.Contains(err.Error(), "registration is closed") {
+		t.Fatalf("late skill registration error = %v", err)
+	}
+
+	defer func() {
+		if got := recover(); got == nil || !strings.Contains(got.(string), "registration is closed") {
+			t.Fatalf("late tool registration panic = %#v", got)
+		}
+	}()
+	AddTool(server, ToolSpec{Name: "late"}, func(context.Context, emptyInput) (emptyOutput, error) { return emptyOutput{}, nil })
 }
 
 func TestDuplicateToolPanics(t *testing.T) {

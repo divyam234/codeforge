@@ -20,15 +20,17 @@ import (
 )
 
 type Manager struct {
-	root           string
-	policy         string
-	allowed        map[string]struct{}
-	shell          string
-	defaultTimeout time.Duration
-	maxOutput      int
-	sem            chan struct{}
-	mu             sync.RWMutex
-	processes      map[string]*running
+	root               string
+	policy             string
+	allowed            map[string]struct{}
+	environmentPolicy  string
+	allowedEnvironment map[string]struct{}
+	shell              string
+	defaultTimeout     time.Duration
+	maxOutput          int
+	sem                chan struct{}
+	mu                 sync.RWMutex
+	processes          map[string]*running
 }
 
 type StartRequest struct {
@@ -108,9 +110,10 @@ type limitedBuffer struct {
 	truncated bool
 }
 
-func NewManager(root, policy string, allowed map[string]struct{}, shell string, maxConcurrent, maxOutput int, timeout time.Duration) *Manager {
+func NewManager(root, policy string, allowed map[string]struct{}, shell string, maxConcurrent, maxOutput int, timeout time.Duration, environmentPolicy string, allowedEnvironment map[string]struct{}) *Manager {
 	return &Manager{
 		root: root, policy: policy, allowed: allowed, shell: shell,
+		environmentPolicy: environmentPolicy, allowedEnvironment: allowedEnvironment,
 		sem: make(chan struct{}, maxConcurrent), maxOutput: maxOutput,
 		defaultTimeout: timeout, processes: make(map[string]*running),
 	}
@@ -118,13 +121,21 @@ func NewManager(root, policy string, allowed map[string]struct{}, shell string, 
 
 func (m *Manager) Policy() string { return m.policy }
 
-func (m *Manager) AllowedCommands() []string {
-	commands := make([]string, 0, len(m.allowed))
-	for command := range m.allowed {
-		commands = append(commands, command)
+func (m *Manager) EnvironmentPolicy() string { return m.environmentPolicy }
+
+func (m *Manager) Shell() string { return m.shell }
+
+func (m *Manager) AllowedCommands() []string { return sortedSet(m.allowed) }
+
+func (m *Manager) AllowedEnvironment() []string { return sortedSet(m.allowedEnvironment) }
+
+func sortedSet(values map[string]struct{}) []string {
+	items := make([]string, 0, len(values))
+	for item := range values {
+		items = append(items, item)
 	}
-	sort.Strings(commands)
-	return commands
+	sort.Strings(items)
+	return items
 }
 
 func (m *Manager) Run(req StartRequest, yield time.Duration) (RunResult, error) {
@@ -219,7 +230,7 @@ func (m *Manager) Start(req StartRequest) (StartResult, error) {
 		return StartResult{}, err
 	}
 	cmd.Dir = cwd
-	cmd.Env = mergeEnvironment(os.Environ(), req.Environment)
+	cmd.Env = m.commandEnvironment(req.Environment)
 	if runtime.GOOS != "windows" {
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	}
@@ -494,6 +505,33 @@ func (m *Manager) relative(abs string) string {
 		return "."
 	}
 	return filepath.ToSlash(rel)
+}
+
+func (m *Manager) commandEnvironment(custom map[string]string) []string {
+	var base []string
+	switch m.environmentPolicy {
+	case "clean":
+		base = nil
+	case "allowlist":
+		base = filterEnvironment(os.Environ(), m.allowedEnvironment)
+	default:
+		base = os.Environ()
+	}
+	return mergeEnvironment(base, custom)
+}
+
+func filterEnvironment(base []string, allowed map[string]struct{}) []string {
+	result := make([]string, 0, len(base))
+	for _, item := range base {
+		key, _, ok := strings.Cut(item, "=")
+		if !ok {
+			continue
+		}
+		if _, ok := allowed[key]; ok {
+			result = append(result, item)
+		}
+	}
+	return result
 }
 
 func mergeEnvironment(base []string, custom map[string]string) []string {

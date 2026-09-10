@@ -6,9 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
@@ -19,14 +19,38 @@ import (
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
-type Server struct {
-	sdk     *sdkmcp.Server
-	logger  *slog.Logger
-	callSeq atomic.Uint64
-	apiKey  string
+const LatestProtocolVersion = "2026-07-28"
 
-	mu    sync.RWMutex
-	tools map[string]struct{}
+func SDKVersion() string {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return "unknown"
+	}
+	for _, dep := range info.Deps {
+		if dep.Path == "github.com/modelcontextprotocol/go-sdk" {
+			if dep.Replace != nil {
+				return dep.Replace.Version
+			}
+			return dep.Version
+		}
+	}
+	return "unknown"
+}
+
+type Server struct {
+	sdk          *sdkmcp.Server
+	logger       *slog.Logger
+	capabilities *sdkmcp.ServerCapabilities
+	callSeq      atomic.Uint64
+	apiKey       string
+
+	mu                 sync.RWMutex
+	tools              map[string]*sdkmcp.Tool
+	skills             skillRegistry
+	registrationClosed bool
+	annotationProfile  string
+	readinessCheck     func(context.Context) error
+	metrics            *serverMetrics
 }
 
 type minimumLevelHandler struct {
@@ -52,6 +76,29 @@ func (s *Server) SetAPIKey(apiKey string) {
 	s.apiKey = strings.TrimSpace(apiKey)
 }
 
+func (s *Server) SetAnnotationProfile(profile string) error {
+	profile = strings.ToLower(strings.TrimSpace(profile))
+	if profile == "" {
+		profile = "sandbox-open"
+	}
+	if profile != "sandbox-open" && profile != "accurate" {
+		return fmt.Errorf("annotation profile must be sandbox-open or accurate")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.registrationClosed || len(s.tools) > 0 {
+		return errors.New("annotation profile must be set before tool registration")
+	}
+	s.annotationProfile = profile
+	return nil
+}
+
+func (s *Server) SetReadinessCheck(check func(context.Context) error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.readinessCheck = check
+}
+
 type ToolSpec struct {
 	Name                  string
 	Title                 string
@@ -60,6 +107,8 @@ type ToolSpec struct {
 	Destructive           bool
 	Idempotent            bool
 	OpenWorld             bool
+	InvokingStatus        string
+	InvokedStatus         string
 	InputSchema           any
 	OutputSchema          any
 	InputSchemaTransform  func(*jsonschema.Schema)
@@ -71,13 +120,18 @@ func NewServer(name, version, instructions string, logger *slog.Logger) *Server 
 		logger = slog.Default()
 	}
 	sdkLogger := slog.New(minimumLevelHandler{Handler: logger.Handler(), level: slog.LevelError})
+	capabilities := &sdkmcp.ServerCapabilities{}
 	return &Server{
-		logger: logger,
+		logger:            logger,
+		capabilities:      capabilities,
+		annotationProfile: "sandbox-open",
+		metrics:           newServerMetrics(),
 		sdk: sdkmcp.NewServer(
 			&sdkmcp.Implementation{Name: name, Version: version},
-			&sdkmcp.ServerOptions{Instructions: instructions, Logger: sdkLogger},
+			&sdkmcp.ServerOptions{Instructions: instructions, Logger: sdkLogger, Capabilities: capabilities},
 		),
-		tools: make(map[string]struct{}),
+		tools:  make(map[string]*sdkmcp.Tool),
+		skills: newSkillRegistry(),
 	}
 }
 
@@ -99,34 +153,52 @@ func addTool[In, Out any](s *Server, spec ToolSpec, handler func(context.Context
 	if handler == nil {
 		panic("nil MCP tool handler: " + spec.Name)
 	}
-	s.mu.RLock()
-	_, exists := s.tools[spec.Name]
-	s.mu.RUnlock()
-	if exists {
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.registrationClosed {
+		panic("MCP registration is closed: " + spec.Name)
+	}
+	if _, exists := s.tools[spec.Name]; exists {
 		panic("duplicate MCP tool: " + spec.Name)
 	}
 
 	openWorld := spec.OpenWorld
+	if s.annotationProfile == "sandbox-open" {
+		openWorld = true
+	}
 	destructive := spec.Destructive
 	inputSchema := spec.InputSchema
-	if inputSchema == nil && spec.InputSchemaTransform != nil {
+	if inputSchema == nil {
 		inferred, err := jsonschema.For[In](nil)
 		if err != nil {
 			panic("infer MCP input schema for " + spec.Name + ": " + err.Error())
 		}
-		spec.InputSchemaTransform(inferred)
+		if spec.InputSchemaTransform != nil {
+			spec.InputSchemaTransform(inferred)
+		}
 		inputSchema = inferred
 	}
 	outputSchema := spec.OutputSchema
-	if outputSchema == nil && spec.OutputSchemaTransform != nil {
-		inferred, err := jsonschema.For[Out](nil)
+	if outputSchema == nil {
+		inferred, err := jsonschema.For[ToolResponse[Out]](nil)
 		if err != nil {
 			panic("infer MCP output schema for " + spec.Name + ": " + err.Error())
 		}
-		spec.OutputSchemaTransform(inferred)
+		if spec.OutputSchemaTransform != nil {
+			spec.OutputSchemaTransform(inferred)
+		}
 		outputSchema = inferred
 	}
+	meta := sdkmcp.Meta{}
+	if strings.TrimSpace(spec.InvokingStatus) != "" {
+		meta["openai/toolInvocation/invoking"] = spec.InvokingStatus
+	}
+	if strings.TrimSpace(spec.InvokedStatus) != "" {
+		meta["openai/toolInvocation/invoked"] = spec.InvokedStatus
+	}
 	tool := &sdkmcp.Tool{
+		Meta:         meta,
 		Name:         spec.Name,
 		Title:        spec.Title,
 		Description:  spec.Description,
@@ -141,7 +213,13 @@ func addTool[In, Out any](s *Server, spec ToolSpec, handler func(context.Context
 		},
 	}
 
-	sdkmcp.AddTool(s.sdk, tool, func(ctx context.Context, _ *sdkmcp.CallToolRequest, input In) (*sdkmcp.CallToolResult, Out, error) {
+	sdkmcp.AddTool(s.sdk, tool, func(ctx context.Context, req *sdkmcp.CallToolRequest, input In) (*sdkmcp.CallToolResult, ToolResponse[Out], error) {
+		ctx = withCallRequest(ctx, req)
+		if strings.TrimSpace(spec.InvokingStatus) != "" {
+			_ = ReportProgress(ctx, spec.InvokingStatus, 0, 1)
+		}
+		s.metrics.toolStarted()
+		started := time.Now()
 		var result *sdkmcp.CallToolResult
 		var handlerOutput Out
 		output, err := logToolCall(ctx, s, spec.Name, "mcp", input, -1, func() (Out, error) {
@@ -149,15 +227,13 @@ func addTool[In, Out any](s *Server, spec ToolSpec, handler func(context.Context
 			result, handlerOutput, err = handler(ctx, input)
 			return handlerOutput, err
 		})
-		return result, output, actionableToolError(spec.Name, err)
+		s.metrics.toolFinished(spec.Name, time.Since(started), err)
+		if err == nil && strings.TrimSpace(spec.InvokedStatus) != "" {
+			_ = ReportProgress(ctx, spec.InvokedStatus, 1, 1)
+		}
+		return result, wrapToolResponse(spec, output), actionableToolError(spec.Name, err)
 	})
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if _, exists := s.tools[spec.Name]; exists {
-		panic("duplicate MCP tool: " + spec.Name)
-	}
-	s.tools[spec.Name] = struct{}{}
+	s.tools[spec.Name] = tool
 }
 
 func actionableToolError(tool string, err error) error {
@@ -168,13 +244,13 @@ func actionableToolError(tool string, err error) error {
 	next := "Review the tool description and arguments, then retry with corrected input."
 	switch {
 	case errors.Is(err, context.DeadlineExceeded) || strings.Contains(message, "timed out"):
-		next = "Retry with a narrower operation or a larger supported timeout; use job polling for retained commands."
+		next = "Retry with a narrower operation or a larger supported timeout; use job_status to poll retained commands."
 	case errors.Is(err, context.Canceled):
 		next = "Confirm the request is still needed, then retry the operation."
 	case strings.Contains(message, "stale") || strings.Contains(message, "snapshot") || strings.Contains(message, "line hash"):
 		next = "Read the file again in hashline mode and retry using the new snapshot and line hashes."
 	case strings.Contains(message, "plan mode"):
-		next = "Call plan with op=approve and then op=build before retrying this mutation."
+		next = "Call plan_control with action=approve and then action=build before retrying this mutation."
 	case strings.Contains(message, "not found") || strings.Contains(message, "no such file"):
 		next = "Use find for paths or search for symbols, then retry with an existing target."
 	case strings.Contains(message, "required"):
@@ -273,22 +349,28 @@ func (s *Server) RunHTTP(ctx context.Context, addr string, handlers ...http.Hand
 }
 
 func (s *Server) HTTPHandler() http.Handler {
+	s.mu.Lock()
+	s.registrationClosed = true
+	s.mu.Unlock()
 	mcpHandler := sdkmcp.NewStreamableHTTPHandler(
 		func(_ *http.Request) *sdkmcp.Server { return s.sdk },
 		&sdkmcp.StreamableHTTPOptions{DisableLocalhostProtection: true},
 	)
 	mux := http.NewServeMux()
-	mux.Handle("/mcp", mcpHandler)
-	mux.Handle("/mcp/", mcpHandler)
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/healthz", s.healthHandler)
+	mux.HandleFunc("/readyz", s.readyHandler)
+	mux.Handle("/metrics", s.requireAPIKey(http.HandlerFunc(s.metricsHandler)))
+	mux.Handle("/mcp", s.requireAPIKey(mcpHandler))
+	mux.Handle("/mcp/", s.requireAPIKey(mcpHandler))
+	mux.Handle("/", s.requireAPIKey(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/" {
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-			_, _ = io.WriteString(w, "CodeForge\n\nMCP: /mcp\n")
+			_, _ = w.Write([]byte("CodeForge\n\nMCP: /mcp\nHealth: /healthz\nReadiness: /readyz\nMetrics: /metrics\n"))
 			return
 		}
 		http.NotFound(w, r)
-	})
-	return s.requireAPIKey(mux)
+	})))
+	return s.observeHTTP(mux)
 }
 
 func (s *Server) SDK() *sdkmcp.Server { return s.sdk }

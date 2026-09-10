@@ -15,7 +15,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const schemaVersion = 1
+const schemaVersion = 2
 
 type Store struct {
 	path string
@@ -49,6 +49,15 @@ type WorkflowRecord struct {
 	BuiltAt     time.Time
 }
 
+type OperationRecord struct {
+	WorkspaceID string
+	Tool        string
+	OperationID string
+	InputHash   string
+	OutputJSON  string
+	CreatedAt   time.Time
+}
+
 func Open(stateDir string) (*Store, error) {
 	stateDir = strings.TrimSpace(stateDir)
 	if stateDir == "" {
@@ -78,6 +87,8 @@ func Open(stateDir string) (*Store, error) {
 func (s *Store) Path() string { return s.path }
 
 func (s *Store) Close() error { return s.db.Close() }
+
+func (s *Store) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
 
 func (s *Store) init(ctx context.Context) error {
 	for _, stmt := range []string{
@@ -121,6 +132,16 @@ func (s *Store) init(ctx context.Context) error {
 			updated_at INTEGER NOT NULL DEFAULT 0,
 			approved_at INTEGER NOT NULL DEFAULT 0,
 			built_at INTEGER NOT NULL DEFAULT 0,
+			FOREIGN KEY(workspace_id) REFERENCES workspaces(id)
+		)`,
+		`CREATE TABLE IF NOT EXISTS operation_results (
+			workspace_id TEXT NOT NULL,
+			tool TEXT NOT NULL,
+			operation_id TEXT NOT NULL,
+			input_hash TEXT NOT NULL,
+			output_json TEXT NOT NULL,
+			created_at INTEGER NOT NULL,
+			PRIMARY KEY(workspace_id, tool, operation_id),
 			FOREIGN KEY(workspace_id) REFERENCES workspaces(id)
 		)`,
 	} {
@@ -227,6 +248,57 @@ func (s *Store) TodoJSON(ctx context.Context, workspaceID string) (TodoRecord, b
 	record.CreatedAt = time.Unix(created, 0).UTC()
 	record.UpdatedAt = time.Unix(updated, 0).UTC()
 	return record, true, nil
+}
+
+func (s *Store) OperationResult(ctx context.Context, workspaceID, tool, operationID string, maxAge time.Duration) (OperationRecord, bool, error) {
+	workspaceID = strings.TrimSpace(workspaceID)
+	tool = strings.TrimSpace(tool)
+	operationID = strings.TrimSpace(operationID)
+	if workspaceID == "" || tool == "" || operationID == "" {
+		return OperationRecord{}, false, errors.New("workspace id, tool, and operation id are required")
+	}
+	var record OperationRecord
+	var created int64
+	err := s.db.QueryRowContext(ctx, `SELECT workspace_id, tool, operation_id, input_hash, output_json, created_at
+		FROM operation_results WHERE workspace_id = ? AND tool = ? AND operation_id = ?`, workspaceID, tool, operationID).
+		Scan(&record.WorkspaceID, &record.Tool, &record.OperationID, &record.InputHash, &record.OutputJSON, &created)
+	if errors.Is(err, sql.ErrNoRows) {
+		return OperationRecord{}, false, nil
+	}
+	if err != nil {
+		return OperationRecord{}, false, err
+	}
+	record.CreatedAt = time.Unix(created, 0).UTC()
+	if maxAge > 0 && time.Since(record.CreatedAt) > maxAge {
+		_, _ = s.db.ExecContext(ctx, `DELETE FROM operation_results WHERE workspace_id = ? AND tool = ? AND operation_id = ?`, workspaceID, tool, operationID)
+		return OperationRecord{}, false, nil
+	}
+	return record, true, nil
+}
+
+func (s *Store) SaveOperationResult(ctx context.Context, record OperationRecord, maxAge time.Duration) error {
+	record.WorkspaceID = strings.TrimSpace(record.WorkspaceID)
+	record.Tool = strings.TrimSpace(record.Tool)
+	record.OperationID = strings.TrimSpace(record.OperationID)
+	if record.WorkspaceID == "" || record.Tool == "" || record.OperationID == "" || strings.TrimSpace(record.InputHash) == "" {
+		return errors.New("workspace id, tool, operation id, and input hash are required")
+	}
+	if record.OutputJSON == "" {
+		return errors.New("operation output is required")
+	}
+	now := time.Now().UTC()
+	if record.CreatedAt.IsZero() {
+		record.CreatedAt = now
+	}
+	if maxAge > 0 {
+		cutoff := now.Add(-maxAge).Unix()
+		_, _ = s.db.ExecContext(ctx, `DELETE FROM operation_results WHERE created_at < ?`, cutoff)
+	}
+	_, err := s.db.ExecContext(ctx, `INSERT INTO operation_results (workspace_id, tool, operation_id, input_hash, output_json, created_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT(workspace_id, tool, operation_id) DO UPDATE SET input_hash = excluded.input_hash, output_json = excluded.output_json, created_at = excluded.created_at`,
+		record.WorkspaceID, record.Tool, record.OperationID, record.InputHash, record.OutputJSON, record.CreatedAt.Unix())
+	return err
 }
 
 func (s *Store) SetMeta(ctx context.Context, key, value string) error {

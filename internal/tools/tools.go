@@ -44,8 +44,10 @@ type Registry struct {
 	Processes        *proc.Manager
 	ForegroundYield  time.Duration
 	Camofox          *CamofoxClient
+	MCPServer        *mcp.Server
 
 	mu            sync.Mutex
+	operationMu   sync.Mutex
 	todoCache     map[string]*todoState
 	workflowCache map[string]*workflowState
 }
@@ -99,17 +101,43 @@ type CWDInput struct {
 }
 
 type WorkspaceOutput struct {
-	WorkspaceRoot   string   `json:"workspace_root"`
-	CWD             string   `json:"cwd"`
-	CommandPolicy   string   `json:"command_policy,omitempty"`
-	AllowedCommands []string `json:"allowed_commands,omitempty"`
-	StateDB         string   `json:"state_db,omitempty"`
-	DeleteEnabled   bool     `json:"delete_enabled,omitempty"`
-	EditingWorkflow string   `json:"editing_workflow,omitempty"`
-	CommandWorkflow string   `json:"command_workflow,omitempty"`
-	WorkflowMode    string   `json:"workflow_mode,omitempty"`
-	WorkflowStatus  string   `json:"workflow_status,omitempty"`
-	ActivePlanID    string   `json:"active_plan_id,omitempty"`
+	WorkspaceRoot      string   `json:"workspace_root"`
+	CWD                string   `json:"cwd"`
+	CommandPolicy      string   `json:"command_policy,omitempty"`
+	AllowedCommands    []string `json:"allowed_commands,omitempty"`
+	EnvironmentPolicy  string   `json:"environment_policy,omitempty"`
+	AllowedEnvironment []string `json:"allowed_environment,omitempty"`
+	StateDB            string   `json:"state_db,omitempty"`
+	DeleteEnabled      bool     `json:"delete_enabled,omitempty"`
+	EditingWorkflow    string   `json:"editing_workflow,omitempty"`
+	CommandWorkflow    string   `json:"command_workflow,omitempty"`
+	WorkflowMode       string   `json:"workflow_mode,omitempty"`
+	WorkflowStatus     string   `json:"workflow_status,omitempty"`
+	ActivePlanID       string   `json:"active_plan_id,omitempty"`
+	IsGitRepo          bool     `json:"is_git_repo"`
+	RepoRoot           string   `json:"repo_root,omitempty"`
+	GitBranch          string   `json:"git_branch,omitempty"`
+	GitHead            string   `json:"git_head,omitempty"`
+	GitDirty           bool     `json:"git_dirty,omitempty"`
+	GitChangedFiles    []string `json:"git_changed_files,omitempty"`
+}
+
+type DoctorCheck struct {
+	Name    string `json:"name"`
+	Status  string `json:"status"`
+	Path    string `json:"path,omitempty"`
+	Version string `json:"version,omitempty"`
+	Detail  string `json:"detail,omitempty"`
+}
+
+type DoctorOutput struct {
+	CWD                string              `json:"cwd"`
+	WorkspaceRoot      string              `json:"workspace_root"`
+	EnvironmentPolicy  string              `json:"environment_policy"`
+	MCPSDKVersion      string              `json:"mcp_sdk_version"`
+	MCPProtocolVersion string              `json:"mcp_protocol_version"`
+	Checks             []DoctorCheck       `json:"checks"`
+	MCPContract        *mcp.SelfTestResult `json:"mcp_contract,omitempty"`
 }
 
 type InstructionsOutput struct {
@@ -167,14 +195,17 @@ type WriteInput struct {
 	Content          string `json:"content"`
 	ExpectedSnapshot string `json:"expected_snapshot,omitempty"`
 	CreateOnly       bool   `json:"create_only,omitempty"`
+	OperationID      string `json:"operation_id,omitempty" jsonschema:"Optional retry identity. Reusing the same ID with identical input replays the prior successful result for up to 24 hours."`
 }
 
 type WriteOutput struct {
-	CWD     string                `json:"cwd"`
-	Type    string                `json:"type"`
-	Result  workspace.WriteResult `json:"result,omitempty"`
-	Archive map[string]any        `json:"archive,omitempty"`
-	SQLite  map[string]any        `json:"sqlite,omitempty"`
+	CWD         string                `json:"cwd"`
+	Type        string                `json:"type"`
+	Result      workspace.WriteResult `json:"result,omitempty"`
+	Archive     map[string]any        `json:"archive,omitempty"`
+	SQLite      map[string]any        `json:"sqlite,omitempty"`
+	OperationID string                `json:"operation_id,omitempty"`
+	Replayed    bool                  `json:"replayed,omitempty"`
 }
 
 type AstGrepInput struct {
@@ -196,25 +227,29 @@ type AstEditOp struct {
 
 type AstEditInput struct {
 	CWDInput
-	Ops   []AstEditOp `json:"ops"`
-	Paths []string    `json:"paths"`
-	Apply bool        `json:"apply,omitempty" jsonschema:"Apply changes. Defaults to false for preview."`
+	Ops         []AstEditOp `json:"ops"`
+	Paths       []string    `json:"paths"`
+	Apply       bool        `json:"apply,omitempty" jsonschema:"Apply changes. Defaults to false for preview."`
+	OperationID string      `json:"operation_id,omitempty" jsonschema:"Optional retry identity used only when apply=true."`
 }
 
 type AstEditOutput struct {
-	CWD     string `json:"cwd"`
-	Applied bool   `json:"applied"`
-	Output  string `json:"output"`
+	CWD         string `json:"cwd"`
+	Applied     bool   `json:"applied"`
+	Output      string `json:"output"`
+	OperationID string `json:"operation_id,omitempty"`
+	Replayed    bool   `json:"replayed,omitempty"`
 }
 
 type TodoInput struct {
 	CWDInput
-	Op    string     `json:"op" jsonschema:"Todo operation: set, init, view, start, done, drop, rm, append, archive."`
-	Todos []TodoSet  `json:"todos,omitempty" jsonschema:"Full replacement todo list for op=set."`
-	List  []TodoSeed `json:"list,omitempty"`
-	Phase string     `json:"phase,omitempty"`
-	Task  string     `json:"task,omitempty"`
-	Items []string   `json:"items,omitempty"`
+	Op          string     `json:"op" jsonschema:"Todo operation: set, init, view, start, done, drop, rm, append, archive."`
+	Todos       []TodoSet  `json:"todos,omitempty" jsonschema:"Full replacement todo list for op=set."`
+	List        []TodoSeed `json:"list,omitempty"`
+	Phase       string     `json:"phase,omitempty"`
+	Task        string     `json:"task,omitempty"`
+	Items       []string   `json:"items,omitempty"`
+	OperationID string     `json:"operation_id,omitempty" jsonschema:"Optional retry identity for mutating operations."`
 }
 
 type TodoSet struct {
@@ -255,6 +290,8 @@ type TodoOutput struct {
 	AgeSeconds     int64       `json:"age_seconds,omitempty"`
 	Stale          bool        `json:"stale"`
 	Summary        string      `json:"summary"`
+	OperationID    string      `json:"operation_id,omitempty"`
+	Replayed       bool        `json:"replayed,omitempty"`
 }
 
 type TodoError struct {
@@ -267,14 +304,17 @@ type TodoError struct {
 
 type EditInput struct {
 	CWDInput
-	Path     string               `json:"path" jsonschema:"Existing UTF-8 text file relative to cwd."`
-	Snapshot string               `json:"snapshot" jsonschema:"Exact snapshot returned by the latest hashline read of this file."`
-	Edits    []workspace.HashEdit `json:"edits" jsonschema:"One or more non-overlapping edits against the same snapshot; they are applied atomically."`
+	Path        string               `json:"path" jsonschema:"Existing UTF-8 text file relative to cwd."`
+	Snapshot    string               `json:"snapshot" jsonschema:"Exact snapshot returned by the latest hashline read of this file."`
+	Edits       []workspace.HashEdit `json:"edits" jsonschema:"One or more non-overlapping edits against the same snapshot; they are applied atomically."`
+	OperationID string               `json:"operation_id,omitempty" jsonschema:"Optional retry identity. Reusing the same ID with identical input replays the prior successful result for up to 24 hours."`
 }
 
 type EditOutput struct {
-	CWD    string               `json:"cwd"`
-	Result workspace.EditResult `json:"result"`
+	CWD         string               `json:"cwd"`
+	Result      workspace.EditResult `json:"result"`
+	OperationID string               `json:"operation_id,omitempty"`
+	Replayed    bool                 `json:"replayed,omitempty"`
 }
 
 type FindInput struct {
@@ -329,7 +369,7 @@ type BashInput struct {
 type JobInput struct {
 	CWDInput
 	Action         string            `json:"action" jsonschema:"Job action: start, poll, list, write, cancel, or forget."`
-	ID             string            `json:"id,omitempty" jsonschema:"Job/session ID returned by bash or job start."`
+	ID             string            `json:"id,omitempty" jsonschema:"Job/session ID returned by bash or job_control action=start."`
 	Cursor         int64             `json:"cursor,omitempty"`
 	Command        string            `json:"command,omitempty"`
 	Argv           []string          `json:"argv,omitempty"`
@@ -358,21 +398,24 @@ type PlanInput struct {
 	Evidence    []string `json:"evidence,omitempty" jsonschema:"Files, commands, diagnostics, docs, or explicit user constraints already inspected."`
 	Constraints []string `json:"constraints,omitempty" jsonschema:"Safety limits, compatibility needs, repo conventions, test requirements, or tool-call budget."`
 	MaxChars    int      `json:"max_chars,omitempty" jsonschema:"Maximum markdown characters to return. Defaults to 8000."`
+	OperationID string   `json:"operation_id,omitempty" jsonschema:"Optional retry identity for persisted plan mutations."`
 }
 
 type PlanOutput struct {
-	CWD        string   `json:"cwd"`
-	Op         string   `json:"op,omitempty"`
-	Mode       string   `json:"mode"`
-	Status     string   `json:"status"`
-	PlanID     string   `json:"plan_id,omitempty"`
-	Title      string   `json:"title,omitempty"`
-	Markdown   string   `json:"markdown"`
-	Chars      int      `json:"chars"`
-	Sections   []string `json:"sections"`
-	ApprovedAt string   `json:"approved_at,omitempty"`
-	BuiltAt    string   `json:"built_at,omitempty"`
-	Warnings   []string `json:"warnings,omitempty"`
+	CWD         string   `json:"cwd"`
+	Op          string   `json:"op,omitempty"`
+	Mode        string   `json:"mode"`
+	Status      string   `json:"status"`
+	PlanID      string   `json:"plan_id,omitempty"`
+	Title       string   `json:"title,omitempty"`
+	Markdown    string   `json:"markdown"`
+	Chars       int      `json:"chars"`
+	Sections    []string `json:"sections"`
+	ApprovedAt  string   `json:"approved_at,omitempty"`
+	BuiltAt     string   `json:"built_at,omitempty"`
+	Warnings    []string `json:"warnings,omitempty"`
+	OperationID string   `json:"operation_id,omitempty"`
+	Replayed    bool     `json:"replayed,omitempty"`
 }
 
 type LSPInput struct {
@@ -389,22 +432,78 @@ type LSPInput struct {
 }
 
 func (r *Registry) Register(server *mcp.Server) {
-	mcp.AddTool(server, readTool("workspace", "Inspect workspace", "Use this when you need the resolved cwd, workspace boundary, command policy, state database, or workflow mode. Do not use this to load repository instructions or read ordinary source files."), r.workspaceInfo)
-	mcp.AddTool(server, readTool("instructions", "Load repository instructions", "Use this to load applicable AGENTS.md files for a cwd in broad-to-specific scope order. Call it when starting substantial work or after changing cwd; do not use it to read ordinary documentation."), r.instructions)
-	mcp.AddTool(server, openWorldReadTool("read", "Read path or URL", "Use this when you know the exact file, directory, archive, database, notebook, PDF, or HTTP URL to inspect. For text files expected to be 500 lines or fewer, omit start_line and end_line and read the entire file once. Use line bounds only for relevant sections of larger files. Reuse returned content and hashline anchors while the file is unchanged instead of rereading it. Do not use this to search unknown paths or content."), r.read)
-	mcp.AddContentTool(server, readTool("publish_image", "Show a local image", "Use this to make a PNG, JPEG, WebP, or non-animated GIF available for the model to view or analyze. The path may be relative to cwd or any absolute local path; do not use this for URLs, directories, text, PDFs, or downloadable file hosting."), r.publishImage)
-	mcp.AddTool(server, destructiveLocalTool("write", "Create or replace content", "Use this to create a new file or replace a complete file, archive entry, or SQLite row. Provide expected_snapshot when replacing existing content if stale-write protection is needed."), r.write)
-	mcp.AddTool(server, destructiveLocalTool("edit", "Apply anchored file edits", "Use this instead of Python or shell commands for anchored changes to an existing text file. Reuse the exact snapshot and line hashes from a hashline read while the file is unchanged, and batch known non-overlapping changes in one call. Replacements over 100 lines require allow_large_range=true. Edits are atomic and stale inputs are rejected."), r.edit)
-	mcp.AddTool(server, readTool("find", "Find paths by glob", "Use this when you know a filename or glob pattern but not the exact path, such as **/*.go. It uses ripgrep when available, respects ignore files by default, supports exclusion globs, and reports truncation; narrow the pattern instead of paging broad results. Use search for text content and read when the exact path is known."), r.find)
-	mcp.AddTool(server, readTool("search", "Search text content", "Use this to locate literal text or regular-expression matches across files and receive paths, line numbers, and line hashes. It uses ripgrep when available, respects ignore files by default, and supports whole-word and exclusion filters; narrow a truncated query instead of paging broad results. Do not use it for filename-only lookup or structural syntax matching."), r.search)
-	mcp.AddTool(server, readTool("ast_grep", "Search code syntax", "Use this when the request depends on code structure rather than text, such as finding function calls regardless of formatting. Requires ast-grep; use search for plain text and find for paths."), r.astGrep)
-	mcp.AddTool(server, destructiveLocalTool("ast_edit", "Rewrite code syntax", "Use this to preview or apply repeated structural code rewrites with ast-grep. Preview with apply=false first; do not use for a small anchored edit or when ast-grep is unavailable."), r.astEdit)
-	mcp.AddTool(server, destructiveLocalTool("plan", "Control plan and build mode", "Use this for risky work that needs a persisted plan or an explicit read-only planning gate. Follow start, revise if needed, approve, then build; use status to inspect state and do not call for small direct work."), r.plan)
-	mcp.AddTool(server, destructiveLocalTool("todo", "Track execution tasks", "Use this to view or update persisted multi-step work for the current repository. Prefer op=set for an explicit full state; inspect applied and error.hint before assuming a mutation succeeded."), r.todo)
-	mcp.AddTool(server, destructiveLocalTool("lsp", "Inspect language tooling", "Use this for detected tooling, capabilities, and compiler-backed diagnostics. Do not request semantic actions unless capabilities reports them as available; rename and apply operations may modify files."), r.lsp)
-	mcp.AddTool(server, destructiveLocalTool("bash", "Run a foreground command", "Use this for normal Git, formatter, generator, migration, test, build, and diagnostic commands in cwd. Do not use Python, shell redirection, sed, or similar commands for ad hoc file edits when edit, write, or ast_edit applies. Prefer argv; if promoted to background, continue with job action=poll instead of starting the command again."), r.bash)
-	mcp.AddTool(server, destructiveLocalTool("job", "Manage retained processes", "Use this only for retained background work: start a known long-lived process, poll using next_cursor, write stdin, cancel, list, or forget. Do not use action=start for ordinary commands that bash can complete inline."), r.job)
-	//r.registerCamofox(server)
+	r.MCPServer = server
+
+	workspaceSpec := readTool("workspace", "Inspect workspace", "Use this when you need the resolved cwd, workspace boundary, Git state, command/environment policy, or workflow mode. Do not use this to load repository instructions or ordinary source files.")
+	mcp.AddTool(server, workspaceSpec, r.workspaceInfo)
+	mcp.AddTool(server, readTool("doctor", "Inspect harness health", "Use this to diagnose CodeForge, development-tool availability, runtime health, state storage, browser connectivity, and the MCP tool/skill contract in one structured call."), r.doctor)
+	mcp.AddTool(server, readTool("instructions", "Load repository instructions", "Use this to load applicable AGENTS.md files for a cwd in broad-to-specific scope order. Call it when starting substantial work or after changing cwd; do not use this to read ordinary documentation."), r.instructions)
+
+	readSpec := openWorldReadTool("read", "Read path or URL", "Use this when you know the exact file, directory, archive, database, notebook, PDF, or HTTP URL to inspect. For text files expected to be 500 lines or fewer, omit start_line and end_line and read the entire file once; reuse unchanged hashline snapshots instead of rereading.")
+	readSpec.InputSchemaTransform = readInputSchema
+	mcp.AddTool(server, readSpec, r.read)
+	mcp.AddContentTool(server, readTool("publish_image", "Show a local image", "Use this to make a PNG, JPEG, WebP, or non-animated GIF available for model inspection. The path may be relative to cwd or an absolute local path."), r.publishImage)
+
+	writeSpec := destructiveLocalTool("write", "Create or replace content", "Use this to create a new file or replace a complete file, archive entry, or SQLite row. Use operation_id when a caller may retry the mutation, and expected_snapshot when replacing stale-sensitive existing content.")
+	writeSpec.InputSchemaTransform = writeInputSchema
+	writeSpec.InvokingStatus, writeSpec.InvokedStatus = "Writing content", "Content written"
+	mcp.AddTool(server, writeSpec, r.write)
+	editSpec := destructiveLocalTool("edit", "Apply anchored file edits", "Use this for atomic hashline-anchored changes to an existing UTF-8 file. Reuse the exact snapshot and line hashes from read, batch known non-overlapping changes, set allow_large_range for replacements over 100 lines, and expect stale inputs are rejected.")
+	editSpec.InputSchemaTransform = editInputSchema
+	editSpec.InvokingStatus, editSpec.InvokedStatus = "Applying edits", "Edits applied"
+	mcp.AddTool(server, editSpec, r.edit)
+
+	findSpec := readTool("find", "Find paths by glob", "Use this when you know a filename or glob pattern but not the exact location. It uses ripgrep when available, respects ignore files, reports truncation, and should be narrowed instead of paging broad results.")
+	findSpec.InputSchemaTransform = findInputSchema
+	mcp.AddTool(server, findSpec, r.find)
+	searchSpec := readTool("search", "Search text content", "Use this to locate literal or regular-expression matches and receive paths, line numbers, and line hashes. It uses ripgrep when available; narrow the path, glob, or query instead of paging broad results, and use ast_grep for structural syntax.")
+	searchSpec.InputSchemaTransform = searchInputSchema
+	mcp.AddTool(server, searchSpec, r.search)
+	astGrepSpec := readTool("ast_grep", "Search code syntax", "Use this when the request depends on code structure rather than plain text, such as locating calls regardless of formatting. It requires ast-grep; use search for ordinary text and find for filenames.")
+	astGrepSpec.InputSchemaTransform = astGrepInputSchema
+	mcp.AddTool(server, astGrepSpec, r.astGrep)
+	astPreviewSpec := readTool("ast_preview", "Preview structural rewrite", "Use this to preview one or more repeated ast-grep rewrites without modifying files. Review the returned rewrite output before calling ast_rewrite, and use edit instead for small anchored changes.")
+	astPreviewSpec.InputSchemaTransform = astPreviewInputSchema
+	astPreviewSpec.InvokingStatus, astPreviewSpec.InvokedStatus = "Previewing structural rewrite", "Rewrite preview ready"
+	mcp.AddTool(server, astPreviewSpec, r.astPreview)
+	astRewriteSpec := destructiveLocalTool("ast_rewrite", "Apply structural rewrite", "Use this to apply repeated ast-grep rewrites after reviewing ast_preview. Provide operation_id when retries are possible, and use edit instead when the change is small and can be anchored precisely.")
+	astRewriteSpec.InputSchemaTransform = astRewriteInputSchema
+	astRewriteSpec.InvokingStatus, astRewriteSpec.InvokedStatus = "Applying structural rewrite", "Structural rewrite applied"
+	mcp.AddTool(server, astRewriteSpec, r.astRewrite)
+
+	planDraftSpec := readTool("plan_draft", "Draft a plan", "Use this to produce a read-only implementation plan from inspected evidence and constraints without changing persisted workflow mode. Use plan_control only when the plan should become an active execution gate.")
+	planDraftSpec.InputSchemaTransform = planDraftInputSchema
+	mcp.AddTool(server, planDraftSpec, r.planDraft)
+	planStatusSpec := readTool("plan_status", "Inspect plan status", "Use this to inspect the current persisted plan/build workflow state, active plan identifier, and plan text without changing anything. Use plan_control for start, revise, approve, build, or reset transitions.")
+	planStatusSpec.InputSchemaTransform = planStatusInputSchema
+	mcp.AddTool(server, planStatusSpec, r.planStatus)
+	planControlSpec := destructiveLocalTool("plan_control", "Change plan workflow", "Use this to mutate persisted workflow state with action=start, revise, approve, build, or reset. Supply operation_id when a client retry is possible; use plan_status for inspection and plan_draft for a non-persisted draft.")
+	planControlSpec.InputSchemaTransform = planControlInputSchema
+	planControlSpec.InvokingStatus, planControlSpec.InvokedStatus = "Updating plan workflow", "Plan workflow updated"
+	mcp.AddTool(server, planControlSpec, r.planControl)
+	mcp.AddTool(server, readTool("todo_view", "Inspect execution tasks", "Use this to read persisted multi-step execution tasks for the current repository without changing their status or contents. Use todo_update only when a task list or task state must be mutated."), r.todoView)
+	todoUpdateSpec := destructiveLocalTool("todo_update", "Update execution tasks", "Use this to mutate persisted execution tasks with action=set, init, start, done, drop, rm, append, or archive. Supply operation_id for retry-safe updates, and use todo_view for read-only inspection.")
+	todoUpdateSpec.InputSchemaTransform = todoUpdateInputSchema
+	todoUpdateSpec.InvokingStatus, todoUpdateSpec.InvokedStatus = "Updating execution tasks", "Execution tasks updated"
+	mcp.AddTool(server, todoUpdateSpec, r.todoUpdate)
+	lspSpec := readTool("lsp_inspect", "Inspect language tooling", "Use this for detected language tooling, advertised capabilities, and compiler-backed diagnostics. This tool is intentionally read-only; unsupported semantic mutations such as rename are not exposed through this MCP surface.")
+	lspSpec.InputSchemaTransform = lspInspectInputSchema
+	lspSpec.InvokingStatus, lspSpec.InvokedStatus = "Running language diagnostics", "Language diagnostics ready"
+	mcp.AddTool(server, lspSpec, r.lspInspect)
+
+	bashSpec := destructiveLocalTool("bash", "Run a foreground command", "Use this for normal Git, formatter, generator, migration, test, build, and diagnostic commands in cwd. Exactly one of argv or command is required and argv is preferred. Do not use Python, shell redirection, sed, or similar commands for ad hoc file edits; use write, edit, or ast_rewrite instead. If promoted to background, continue with job_status.")
+	bashSpec.InputSchemaTransform = bashInputSchema
+	bashSpec.InvokingStatus, bashSpec.InvokedStatus = "Running command", "Command finished"
+	mcp.AddTool(server, bashSpec, r.bash)
+	jobStatusSpec := readTool("job_status", "Inspect retained processes", "Use this to list retained processes or poll one process from an output cursor without changing process state. Use job_control to start, write to, cancel, or forget a retained process, and use bash for ordinary finite commands.")
+	jobStatusSpec.InputSchemaTransform = jobStatusInputSchema
+	mcp.AddTool(server, jobStatusSpec, r.jobStatus)
+	jobControlSpec := destructiveLocalTool("job_control", "Control retained processes", "Use this only to start a known long-lived retained process, write its stdin, cancel it, or forget completed state. Use job_status for polling/listing and bash for ordinary commands that should finish inline.")
+	jobControlSpec.InputSchemaTransform = jobControlInputSchema
+	jobControlSpec.InvokingStatus, jobControlSpec.InvokedStatus = "Managing retained process", "Retained process updated"
+	mcp.AddTool(server, jobControlSpec, r.jobControl)
+
+	// r.registerCamofox(server)
 }
 
 func (r *Registry) workspaceInfo(ctx context.Context, input CWDInput) (WorkspaceOutput, error) {
@@ -413,16 +512,28 @@ func (r *Registry) workspaceInfo(ctx context.Context, input CWDInput) (Workspace
 		return WorkspaceOutput{}, err
 	}
 	value := WorkspaceOutput{
-		WorkspaceRoot:   r.root(),
-		CWD:             ws.Root,
-		CommandPolicy:   r.Processes.Policy(),
-		StateDB:         r.stateDB(),
-		DeleteEnabled:   ws.AllowDelete,
-		EditingWorkflow: "reuse hashline snapshots and batch anchored changes with edit; use write for complete files; do not use ad hoc commands for file edits",
-		CommandWorkflow: "bash for normal commands; job start only for servers, watchers, interactive programs, or known long jobs",
+		WorkspaceRoot:     r.root(),
+		CWD:               ws.Root,
+		CommandPolicy:     r.Processes.Policy(),
+		EnvironmentPolicy: r.Processes.EnvironmentPolicy(),
+		StateDB:           r.stateDB(),
+		DeleteEnabled:     ws.AllowDelete,
+		EditingWorkflow:   "reuse hashline snapshots and batch anchored changes with edit; use write for complete files; do not use ad hoc commands for file edits",
+		CommandWorkflow:   "bash for normal commands; job_control action=start only for servers, watchers, interactive programs, or known long jobs",
 	}
 	if r.Processes.Policy() == "allowlist" {
 		value.AllowedCommands = r.Processes.AllowedCommands()
+	}
+	if r.Processes.EnvironmentPolicy() == "allowlist" {
+		value.AllowedEnvironment = r.Processes.AllowedEnvironment()
+	}
+	if repoRoot, branch, head, changed, ok := gitWorkspaceState(ctx, ws.Root); ok {
+		value.IsGitRepo = true
+		value.RepoRoot = repoRoot
+		value.GitBranch = branch
+		value.GitHead = head
+		value.GitChangedFiles = changed
+		value.GitDirty = len(changed) > 0
 	}
 	if scope, err := r.workflowScope(ctx, input.CWD); err == nil {
 		if workflow, err := r.loadWorkflowState(ctx, scope.ID); err == nil {
@@ -432,6 +543,116 @@ func (r *Registry) workspaceInfo(ctx context.Context, input CWDInput) (Workspace
 		}
 	}
 	return value, nil
+}
+
+func (r *Registry) doctor(ctx context.Context, input CWDInput) (DoctorOutput, error) {
+	ws, err := r.workspace(input.CWD)
+	if err != nil {
+		return DoctorOutput{}, err
+	}
+	out := DoctorOutput{
+		CWD: ws.Root, WorkspaceRoot: r.root(), EnvironmentPolicy: r.Processes.EnvironmentPolicy(),
+		MCPSDKVersion: mcp.SDKVersion(), MCPProtocolVersion: mcp.LatestProtocolVersion,
+	}
+	out.Checks = append(out.Checks, doctorExecutables(ctx)...)
+	if shell := r.Processes.Shell(); shell != "" {
+		check := DoctorCheck{Name: "shell", Path: shell, Status: "ok"}
+		if _, err := os.Stat(shell); err != nil {
+			check.Status = "error"
+			check.Detail = err.Error()
+		}
+		out.Checks = append(out.Checks, check)
+	}
+	if info, err := os.Stat(ws.Root); err != nil {
+		out.Checks = append(out.Checks, DoctorCheck{Name: "workspace_permissions", Status: "error", Detail: err.Error()})
+	} else {
+		status := "ok"
+		if info.Mode().Perm()&0o222 == 0 {
+			status = "warning"
+		}
+		out.Checks = append(out.Checks, DoctorCheck{Name: "workspace_permissions", Status: status, Detail: info.Mode().Perm().String()})
+	}
+	if r.Store != nil {
+		checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		err := r.Store.Ping(checkCtx)
+		cancel()
+		check := DoctorCheck{Name: "state_db", Path: r.Store.Path(), Status: "ok"}
+		if err != nil {
+			check.Status = "error"
+			check.Detail = err.Error()
+		}
+		out.Checks = append(out.Checks, check)
+	}
+	if r.Camofox != nil {
+		checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		health, err := r.Camofox.health(checkCtx, NoInput{})
+		cancel()
+		check := DoctorCheck{Name: "camofox", Status: "ok"}
+		if err != nil {
+			check.Status = "unavailable"
+			check.Detail = err.Error()
+		} else {
+			check.Detail = fmt.Sprintf("engine=%s browser_connected=%t active_tabs=%d", health.Engine, health.BrowserConnected, health.ActiveTabs)
+			if !health.OK {
+				check.Status = "warning"
+			}
+		}
+		out.Checks = append(out.Checks, check)
+	}
+	if r.MCPServer != nil {
+		selfTest := r.MCPServer.SelfTest()
+		out.MCPContract = &selfTest
+		status := "ok"
+		if !selfTest.OK {
+			status = "error"
+		}
+		out.Checks = append(out.Checks, DoctorCheck{Name: "mcp_contract", Status: status, Detail: fmt.Sprintf("tools=%d skills=%d", selfTest.ToolCount, selfTest.SkillCount)})
+	}
+	return out, nil
+}
+
+func doctorExecutables(ctx context.Context) []DoctorCheck {
+	specs := []struct {
+		name string
+		args []string
+	}{
+		{"git", []string{"--version"}}, {"rg", []string{"--version"}}, {"ast-grep", []string{"--version"}},
+		{"gopls", []string{"version"}}, {"pdftotext", []string{"-v"}}, {"go", []string{"version"}},
+		{"node", []string{"--version"}}, {"python3", []string{"--version"}},
+	}
+	checks := make([]DoctorCheck, len(specs))
+	var wg sync.WaitGroup
+	for i, spec := range specs {
+		i, spec := i, spec
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			checks[i] = doctorExecutable(ctx, spec.name, spec.args...)
+		}()
+	}
+	wg.Wait()
+	return checks
+}
+
+func doctorExecutable(ctx context.Context, name string, args ...string) DoctorCheck {
+	path, err := exec.LookPath(name)
+	if err != nil {
+		return DoctorCheck{Name: name, Status: "missing", Detail: err.Error()}
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(checkCtx, path, args...)
+	output, err := cmd.CombinedOutput()
+	version := strings.TrimSpace(string(output))
+	if line, _, ok := strings.Cut(version, "\n"); ok {
+		version = strings.TrimSpace(line)
+	}
+	check := DoctorCheck{Name: name, Path: path, Version: version, Status: "ok"}
+	if err != nil {
+		check.Status = "error"
+		check.Detail = err.Error()
+	}
+	return check
 }
 
 func (r *Registry) instructions(ctx context.Context, input CWDInput) (InstructionsOutput, error) {
@@ -575,6 +796,15 @@ func (r *Registry) write(ctx context.Context, input WriteInput) (WriteOutput, er
 	if err := r.requireBuildMode(ctx, input.CWD, "write"); err != nil {
 		return WriteOutput{}, err
 	}
+	output, replayed, err := withOperationReplay(ctx, r, input.CWD, "write", input.OperationID, input, func() (WriteOutput, error) {
+		return r.writeOnce(ctx, input)
+	})
+	output.OperationID = input.OperationID
+	output.Replayed = replayed
+	return output, err
+}
+
+func (r *Registry) writeOnce(_ context.Context, input WriteInput) (WriteOutput, error) {
 	ws, err := r.workspace(input.CWD)
 	if err != nil {
 		return WriteOutput{}, err
@@ -600,12 +830,17 @@ func (r *Registry) edit(ctx context.Context, input EditInput) (EditOutput, error
 	if err := r.requireBuildMode(ctx, input.CWD, "edit"); err != nil {
 		return EditOutput{}, err
 	}
-	ws, err := r.workspace(input.CWD)
-	if err != nil {
-		return EditOutput{}, err
-	}
-	result, err := ws.EditFile(input.Path, input.Snapshot, input.Edits)
-	return EditOutput{CWD: ws.Root, Result: result}, err
+	output, replayed, err := withOperationReplay(ctx, r, input.CWD, "edit", input.OperationID, input, func() (EditOutput, error) {
+		ws, err := r.workspace(input.CWD)
+		if err != nil {
+			return EditOutput{}, err
+		}
+		result, err := ws.EditFile(input.Path, input.Snapshot, input.Edits)
+		return EditOutput{CWD: ws.Root, Result: result}, err
+	})
+	output.OperationID = input.OperationID
+	output.Replayed = replayed
+	return output, err
 }
 
 func (r *Registry) find(ctx context.Context, input FindInput) (FindOutput, error) {
@@ -693,8 +928,20 @@ func (r *Registry) astGrep(_ context.Context, input AstGrepInput) (AstGrepOutput
 }
 
 func (r *Registry) astEdit(ctx context.Context, input AstEditInput) (AstEditOutput, error) {
+	if !input.Apply {
+		return r.astEditOnce(ctx, input)
+	}
+	output, replayed, err := withOperationReplay(ctx, r, input.CWD, "ast_rewrite", input.OperationID, input, func() (AstEditOutput, error) {
+		return r.astEditOnce(ctx, input)
+	})
+	output.OperationID = input.OperationID
+	output.Replayed = replayed
+	return output, err
+}
+
+func (r *Registry) astEditOnce(ctx context.Context, input AstEditInput) (AstEditOutput, error) {
 	if input.Apply {
-		if err := r.requireBuildMode(ctx, input.CWD, "ast_edit apply"); err != nil {
+		if err := r.requireBuildMode(ctx, input.CWD, "ast_rewrite"); err != nil {
 			return AstEditOutput{}, err
 		}
 	}
@@ -709,7 +956,8 @@ func (r *Registry) astEdit(ctx context.Context, input AstEditInput) (AstEditOutp
 		input.Paths = []string{"."}
 	}
 	var combined strings.Builder
-	for _, op := range input.Ops {
+	for i, op := range input.Ops {
+		_ = mcp.ReportProgress(ctx, "Running structural rewrite", float64(i), float64(len(input.Ops)))
 		if strings.TrimSpace(op.Pattern) == "" {
 			return AstEditOutput{}, errors.New("op pat is required")
 		}
@@ -727,10 +975,28 @@ func (r *Registry) astEdit(ctx context.Context, input AstEditInput) (AstEditOutp
 			combined.WriteByte('\n')
 		}
 	}
+	_ = mcp.ReportProgress(ctx, "Structural rewrite complete", float64(len(input.Ops)), float64(len(input.Ops)))
 	return AstEditOutput{CWD: ws.Root, Applied: input.Apply, Output: combined.String()}, nil
 }
 
 func (r *Registry) plan(ctx context.Context, input PlanInput) (PlanOutput, error) {
+	op := strings.ToLower(strings.TrimSpace(input.Op))
+	if op == "" {
+		op = "draft"
+	}
+	input.Op = op
+	if op == "draft" || op == "status" {
+		return r.planOnce(ctx, input)
+	}
+	output, replayed, err := withOperationReplay(ctx, r, input.CWD, "plan_control", input.OperationID, input, func() (PlanOutput, error) {
+		return r.planOnce(ctx, input)
+	})
+	output.OperationID = input.OperationID
+	output.Replayed = replayed
+	return output, err
+}
+
+func (r *Registry) planOnce(ctx context.Context, input PlanInput) (PlanOutput, error) {
 	ws, err := r.workspace(input.CWD)
 	if err != nil {
 		return PlanOutput{}, err
@@ -746,6 +1012,10 @@ func (r *Registry) plan(ctx context.Context, input PlanInput) (PlanOutput, error
 	state, err := r.loadWorkflowState(ctx, scope.ID)
 	if err != nil {
 		return PlanOutput{}, err
+	}
+	if op == "draft" {
+		cloned := *state
+		state = &cloned
 	}
 	warnings := []string{}
 	if (op == "draft" || op == "start") && len(input.Evidence) == 0 {
@@ -782,7 +1052,7 @@ func (r *Registry) plan(ctx context.Context, input PlanInput) (PlanOutput, error
 			return PlanOutput{}, err
 		}
 		if strings.TrimSpace(input.Markdown) == "" {
-			return PlanOutput{}, errors.New("markdown is required for plan op=revise")
+			return PlanOutput{}, errors.New("markdown is required for plan_control action=revise")
 		}
 		state.markdown = strings.TrimSpace(input.Markdown)
 		state.status = "draft"
@@ -818,7 +1088,7 @@ func (r *Registry) plan(ctx context.Context, input PlanInput) (PlanOutput, error
 		state.updated = time.Now().UTC()
 		saved = true
 	default:
-		return PlanOutput{}, errors.New("plan op must be draft, start, revise, status, approve, build, or reset")
+		return PlanOutput{}, errors.New("plan action must be draft, start, revise, status, approve, build, or reset")
 	}
 	if saved {
 		if err := r.saveWorkflowState(ctx, scope.ID, state); err != nil {
@@ -845,8 +1115,25 @@ func (r *Registry) todo(ctx context.Context, input TodoInput) (TodoOutput, error
 	if op == "" {
 		op = "view"
 	}
+	input.Op = op
+	if op == "view" {
+		return r.todoOnce(ctx, input)
+	}
+	output, replayed, err := withOperationReplay(ctx, r, input.CWD, "todo_update", input.OperationID, input, func() (TodoOutput, error) {
+		return r.todoOnce(ctx, input)
+	})
+	output.OperationID = input.OperationID
+	output.Replayed = replayed
+	return output, err
+}
+
+func (r *Registry) todoOnce(ctx context.Context, input TodoInput) (TodoOutput, error) {
+	op := strings.ToLower(strings.TrimSpace(input.Op))
+	if op == "" {
+		op = "view"
+	}
 	if op != "view" {
-		if err := r.requireBuildMode(ctx, input.CWD, "todo "+op); err != nil {
+		if err := r.requireBuildMode(ctx, input.CWD, "todo_update action="+op); err != nil {
 			return TodoOutput{}, err
 		}
 	}
@@ -883,7 +1170,7 @@ func (r *Registry) todo(ctx context.Context, input TodoInput) (TodoOutput, error
 	case "archive":
 		next = nil
 	default:
-		err = todoValidationError{code: "invalid_op", message: "todo op must be set, init, view, start, done, drop, rm, append, or archive", field: "op", hint: "Use one of: set, init, view, start, done, drop, rm, append, archive."}
+		err = todoValidationError{code: "invalid_op", message: "todo action must be set, init, view, start, done, drop, rm, append, or archive", field: "action", hint: "Use todo_view for inspection or todo_update with a supported action."}
 	}
 	if err != nil {
 		if validation, ok := asTodoValidationError(err); ok {
@@ -1065,14 +1352,14 @@ func (r *Registry) requireBuildMode(ctx context.Context, cwd, tool string) error
 		return err
 	}
 	if state.mode == "plan" {
-		return fmt.Errorf("%s is blocked in plan mode; call plan op=approve then plan op=build before mutating files, todos, jobs, or commands", tool)
+		return fmt.Errorf("%s is blocked in plan mode; call plan_control action=approve then plan_control action=build before mutating files, todos, jobs, or commands", tool)
 	}
 	return nil
 }
 
 func validateActivePlan(planID string, state *workflowState) error {
 	if strings.TrimSpace(state.planID) == "" {
-		return errors.New("no active plan; call plan op=start first")
+		return errors.New("no active plan; call plan_control action=start first")
 	}
 	if strings.TrimSpace(planID) != "" && planID != state.planID {
 		return fmt.Errorf("plan_id %q is not active", planID)
@@ -1135,6 +1422,60 @@ func gitRepoRoot(ctx context.Context, cwd string) (string, bool) {
 	return root, true
 }
 
+func gitWorkspaceState(ctx context.Context, cwd string) (root, branch, head string, changed []string, ok bool) {
+	root, ok = gitRepoRoot(ctx, cwd)
+	if !ok {
+		return "", "", "", nil, false
+	}
+	branch, _ = gitOutput(ctx, root, "symbolic-ref", "--short", "-q", "HEAD")
+	head, _ = gitOutput(ctx, root, "rev-parse", "--verify", "HEAD")
+	changed = gitChangedFiles(ctx, root)
+	return root, branch, head, changed, true
+}
+
+func gitOutput(ctx context.Context, cwd string, args ...string) (string, error) {
+	bin, err := exec.LookPath("git")
+	if err != nil {
+		return "", err
+	}
+	cmdCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(cmdCtx, bin, args...)
+	cmd.Dir = cwd
+	out, err := cmd.Output()
+	return strings.TrimSpace(string(out)), err
+}
+
+func gitChangedFiles(ctx context.Context, cwd string) []string {
+	bin, err := exec.LookPath("git")
+	if err != nil {
+		return nil
+	}
+	cmdCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(cmdCtx, bin, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+	cmd.Dir = cwd
+	out, err := cmd.Output()
+	if err != nil {
+		return nil
+	}
+	parts := bytes.Split(out, []byte{0})
+	changed := make([]string, 0, len(parts))
+	for i := 0; i < len(parts); i++ {
+		record := parts[i]
+		if len(record) < 4 {
+			continue
+		}
+		status := string(record[:2])
+		changed = append(changed, string(record[3:]))
+		if strings.ContainsAny(status, "RC") && i+1 < len(parts) {
+			i++
+		}
+	}
+	sort.Strings(changed)
+	return changed
+}
+
 func idForPath(path string) string {
 	sum := sha256.Sum256([]byte(path))
 	return hex.EncodeToString(sum[:8])
@@ -1183,7 +1524,7 @@ func (r *Registry) job(ctx context.Context, input JobInput) (JobOutput, error) {
 	action := strings.ToLower(strings.TrimSpace(input.Action))
 	switch action {
 	case "start":
-		if err := r.requireBuildMode(ctx, input.CWD, "job start"); err != nil {
+		if err := r.requireBuildMode(ctx, input.CWD, "job_control action=start"); err != nil {
 			return JobOutput{}, err
 		}
 		ws, err := r.workspace(input.CWD)
@@ -1202,7 +1543,7 @@ func (r *Registry) job(ctx context.Context, input JobInput) (JobOutput, error) {
 		processes := r.Processes.List()
 		return JobOutput{Action: "list", Processes: processes, Count: len(processes)}, nil
 	case "write":
-		if err := r.requireBuildMode(ctx, input.CWD, "job write"); err != nil {
+		if err := r.requireBuildMode(ctx, input.CWD, "job_control action=write"); err != nil {
 			return JobOutput{}, err
 		}
 		if err := r.Processes.WriteStdin(input.ID, input.Input, input.CloseAfter); err != nil {
@@ -1210,7 +1551,7 @@ func (r *Registry) job(ctx context.Context, input JobInput) (JobOutput, error) {
 		}
 		return JobOutput{Action: "write", Written: len(input.Input), Done: true}, nil
 	case "cancel":
-		if err := r.requireBuildMode(ctx, input.CWD, "job cancel"); err != nil {
+		if err := r.requireBuildMode(ctx, input.CWD, "job_control action=cancel"); err != nil {
 			return JobOutput{}, err
 		}
 		if err := r.Processes.Cancel(input.ID); err != nil {
@@ -1223,7 +1564,7 @@ func (r *Registry) job(ctx context.Context, input JobInput) (JobOutput, error) {
 		}
 		return JobOutput{Action: "forget", Done: true}, nil
 	default:
-		return JobOutput{}, errors.New("job action must be start, poll, list, write, cancel, or forget")
+		return JobOutput{}, errors.New("job action must match the job_status or job_control public contract")
 	}
 }
 
@@ -1961,7 +2302,7 @@ func limitMarkdown(value string, maxChars int) (string, bool) {
 func runAstGrep(cwd string, args ...string) (string, error) {
 	bin, err := exec.LookPath("ast-grep")
 	if err != nil {
-		return "", errors.New("ast-grep executable is required for ast_grep and ast_edit")
+		return "", errors.New("ast-grep executable is required for ast_grep, ast_preview, and ast_rewrite")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -1985,7 +2326,7 @@ func cloneTodos(in []TodoPhase) []TodoPhase {
 
 func normalizeTodoSet(in []TodoSet) ([]TodoPhase, []string, error) {
 	if len(in) == 0 {
-		return nil, nil, todoValidationError{code: "missing_todos", message: "todo set requires todos", field: "todos", hint: "Call todo op=set with todos containing content/status/priority entries."}
+		return nil, nil, todoValidationError{code: "missing_todos", message: "todo_update action=set requires todos", field: "todos", hint: "Call todo_update with action=set and todos containing content/status/priority entries."}
 	}
 	phaseIndex := map[string]int{}
 	seenTasks := map[string]bool{}
@@ -2080,7 +2421,7 @@ func flattenTodos(phases []TodoPhase) []TodoSet {
 
 func normalizeTodoList(in []TodoSeed) ([]TodoPhase, []string, error) {
 	if len(in) == 0 {
-		return nil, nil, todoValidationError{code: "missing_list", message: "todo init requires list", field: "list", hint: "Call todo op=init with list containing phase/items entries."}
+		return nil, nil, todoValidationError{code: "missing_list", message: "todo_update action=init requires list", field: "list", hint: "Call todo_update with action=init and list containing phase/items entries."}
 	}
 	out := make([]TodoPhase, 0, len(in))
 	phaseIndex := map[string]int{}
@@ -2131,7 +2472,7 @@ func todoAppend(phases []TodoPhase, phase string, items []string) ([]TodoPhase, 
 		phase = "Todos"
 	}
 	if len(items) == 0 {
-		return nil, todoValidationError{code: "missing_items", message: "todo append requires items", field: "items", hint: "Call todo op=append with one or more items."}
+		return nil, todoValidationError{code: "missing_items", message: "todo_update action=append requires items", field: "items", hint: "Call todo_update with action=append and one or more items."}
 	}
 	idx := findPhase(phases, phase)
 	if idx < 0 {
@@ -2215,10 +2556,10 @@ func findTodo(phases []TodoPhase, phase, task string, wholePhase bool) (int, int
 	if strings.TrimSpace(phase) != "" {
 		pi = findPhase(phases, phase)
 		if pi < 0 {
-			return 0, 0, todoValidationError{code: "missing_phase", message: fmt.Sprintf("todo phase %q not found", phase), field: "phase", hint: "Run todo op=view to inspect phases, or use todo op=append to create the phase."}
+			return 0, 0, todoValidationError{code: "missing_phase", message: fmt.Sprintf("todo phase %q not found", phase), field: "phase", hint: "Use todo_view to inspect phases, or todo_update action=append to create the phase."}
 		}
 	} else if len(phases) == 0 {
-		return 0, 0, todoValidationError{code: "empty_todo", message: "todo list is empty", hint: "Call todo op=init before starting, completing, dropping, or removing tasks."}
+		return 0, 0, todoValidationError{code: "empty_todo", message: "todo list is empty", hint: "Call todo_update action=init before starting, completing, dropping, or removing tasks."}
 	}
 	if wholePhase {
 		return pi, -1, nil
@@ -2239,7 +2580,7 @@ func findTodo(phases []TodoPhase, phase, task string, wholePhase bool) (int, int
 	if len(matches) > 1 {
 		return 0, 0, todoValidationError{code: "ambiguous_task", message: fmt.Sprintf("todo task %q matched multiple tasks", task), field: "task", hint: "Provide the phase and a longer task substring."}
 	}
-	return 0, 0, todoValidationError{code: "missing_task", message: fmt.Sprintf("todo task %q not found", task), field: "task", hint: "Run todo op=view to inspect tasks, or use todo op=append to add the task."}
+	return 0, 0, todoValidationError{code: "missing_task", message: fmt.Sprintf("todo task %q not found", task), field: "task", hint: "Use todo_view to inspect tasks, or todo_update action=append to add the task."}
 }
 
 func formatTodos(phases []TodoPhase) string {

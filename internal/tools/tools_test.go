@@ -43,7 +43,7 @@ func testShell() string {
 func testRegistry(t *testing.T) (*Registry, string) {
 	t.Helper()
 	root := t.TempDir()
-	processes := proc.NewManager(root, "unrestricted", nil, testShell(), 3, 1<<20, 5*time.Second)
+	processes := proc.NewManager(root, "unrestricted", nil, testShell(), 3, 1<<20, 5*time.Second, "inherit", nil)
 	return &Registry{
 		Root: root, MaxFileBytes: 1 << 20, MaxSearchResults: 100, MaxTreeEntries: 100,
 		AllowDelete: true, Processes: processes, ForegroundYield: 100 * time.Millisecond,
@@ -60,7 +60,7 @@ func testPersistentRegistry(t *testing.T, root, stateDir string) *Registry {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-	processes := proc.NewManager(root, "unrestricted", nil, testShell(), 3, 1<<20, 5*time.Second)
+	processes := proc.NewManager(root, "unrestricted", nil, testShell(), 3, 1<<20, 5*time.Second, "inherit", nil)
 	return &Registry{
 		Root: root, MaxFileBytes: 1 << 20, MaxSearchResults: 100, MaxTreeEntries: 100,
 		AllowDelete: true, Store: store, Processes: processes, ForegroundYield: 100 * time.Millisecond,
@@ -89,6 +89,17 @@ func connectRegistry(t *testing.T, registry *Registry) *sdkmcp.ClientSession {
 }
 
 func call(t *testing.T, session *sdkmcp.ClientSession, name string, args map[string]any) *sdkmcp.CallToolResult {
+	t.Helper()
+	result := callEnvelope(t, session, name, args)
+	envelope, ok := result.StructuredContent.(map[string]any)
+	if !ok || envelope["status"] != "ok" {
+		t.Fatalf("tool %s returned invalid response envelope: %#v", name, result.StructuredContent)
+	}
+	result.StructuredContent = envelope["result"]
+	return result
+}
+
+func callEnvelope(t *testing.T, session *sdkmcp.ClientSession, name string, args map[string]any) *sdkmcp.CallToolResult {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -132,7 +143,7 @@ func TestRegisterExposesCompactHarnessTools(t *testing.T) {
 			t.Fatalf("tool %s lacks typed schemas", tool.Name)
 		}
 	}
-	want := []string{"workspace", "instructions", "read", "publish_image", "write", "edit", "find", "search", "ast_grep", "ast_edit", "plan", "todo", "lsp", "bash", "job"}
+	want := []string{"workspace", "doctor", "instructions", "read", "publish_image", "write", "edit", "find", "search", "ast_grep", "ast_preview", "ast_rewrite", "plan_draft", "plan_status", "plan_control", "todo_view", "todo_update", "lsp_inspect", "bash", "job_status", "job_control"}
 	if len(listed.Tools) != len(want) {
 		t.Fatalf("tool count = %d, want %d: %#v", len(listed.Tools), len(want), names)
 	}
@@ -141,7 +152,7 @@ func TestRegisterExposesCompactHarnessTools(t *testing.T) {
 			t.Fatalf("tool %s missing", name)
 		}
 	}
-	for _, removed := range []string{"project_list", "project_create", "project_select", "plan_list", "file_read", "command_run", "process_start"} {
+	for _, removed := range []string{"project_list", "project_create", "project_select", "plan_list", "file_read", "command_run", "process_start", "ast_edit", "plan", "todo", "lsp", "job"} {
 		if names[removed] {
 			t.Fatalf("removed tool %s is still registered", removed)
 		}
@@ -164,21 +175,27 @@ func TestToolAnnotationsMatchHarnessCapabilities(t *testing.T) {
 		openWorld   bool
 	}
 	expected := map[string]expectedAnnotations{
-		"workspace":     {readOnly: true, idempotent: true},
-		"instructions":  {readOnly: true, idempotent: true},
+		"workspace":     {readOnly: true, idempotent: true, openWorld: true},
+		"doctor":        {readOnly: true, idempotent: true, openWorld: true},
+		"instructions":  {readOnly: true, idempotent: true, openWorld: true},
 		"read":          {readOnly: true, idempotent: true, openWorld: true},
-		"publish_image": {readOnly: true, idempotent: true},
-		"find":          {readOnly: true, idempotent: true},
-		"search":        {readOnly: true, idempotent: true},
-		"ast_grep":      {readOnly: true, idempotent: true},
-		"plan":          {},
-		"write":         {},
-		"edit":          {},
-		"ast_edit":      {},
-		"todo":          {},
-		"lsp":           {},
-		"bash":          {},
-		"job":           {},
+		"publish_image": {readOnly: true, idempotent: true, openWorld: true},
+		"find":          {readOnly: true, idempotent: true, openWorld: true},
+		"search":        {readOnly: true, idempotent: true, openWorld: true},
+		"ast_grep":      {readOnly: true, idempotent: true, openWorld: true},
+		"ast_preview":   {readOnly: true, idempotent: true, openWorld: true},
+		"plan_draft":    {readOnly: true, idempotent: true, openWorld: true},
+		"plan_status":   {readOnly: true, idempotent: true, openWorld: true},
+		"todo_view":     {readOnly: true, idempotent: true, openWorld: true},
+		"lsp_inspect":   {readOnly: true, idempotent: true, openWorld: true},
+		"job_status":    {readOnly: true, idempotent: true, openWorld: true},
+		"write":         {openWorld: true},
+		"edit":          {openWorld: true},
+		"ast_rewrite":   {openWorld: true},
+		"plan_control":  {openWorld: true},
+		"todo_update":   {openWorld: true},
+		"bash":          {openWorld: true},
+		"job_control":   {openWorld: true},
 	}
 	for _, tool := range listed.Tools {
 		want, ok := expected[tool.Name]
@@ -282,6 +299,23 @@ func TestReadReturnsMoreThanTwoThousandLinesInOneCall(t *testing.T) {
 	}
 }
 
+func TestWriteOperationIDReplaysSuccessfulMutation(t *testing.T) {
+	root := t.TempDir()
+	stateDir := t.TempDir()
+	registry := testPersistentRegistry(t, root, stateDir)
+	session := connectRegistry(t, registry)
+	args := map[string]any{"path": "once.txt", "content": "only once\n", "create_only": true, "operation_id": "write-once"}
+	first := call(t, session, "write", args).StructuredContent.(map[string]any)
+	if first["operation_id"] != "write-once" || first["replayed"] == true {
+		t.Fatalf("unexpected first operation result: %#v", first)
+	}
+	second := call(t, session, "write", args).StructuredContent.(map[string]any)
+	if second["operation_id"] != "write-once" || second["replayed"] != true {
+		t.Fatalf("expected replayed write result: %#v", second)
+	}
+	callError(t, session, "write", map[string]any{"path": "once.txt", "content": "different\n", "create_only": true, "operation_id": "write-once"})
+}
+
 func TestEditAppliesMultipleAnchoredChangesAndRejectsStaleSnapshotOverMCP(t *testing.T) {
 	registry, _ := testRegistry(t)
 	session := connectRegistry(t, registry)
@@ -357,6 +391,59 @@ func TestCWDScopedReadWriteEditFindAndSearch(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(root, "one", "pkg", "a.go"))
 	if err != nil || !strings.Contains(string(data), "changed") {
 		t.Fatalf("edit missing: %s, %v", data, err)
+	}
+}
+
+func TestWorkspaceIncludesGitStateAndDoctorIsStructured(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	registry, root := testRegistry(t)
+	repo := filepath.Join(root, "repo")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"init"}, {"config", "user.email", "test@example.com"}, {"config", "user.name", "Test User"}} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v: %s", args, err, out)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(repo, "tracked.txt"), []byte("one\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"add", "tracked.txt"}, {"commit", "-m", "initial"}} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v: %s", args, err, out)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(repo, "tracked.txt"), []byte("changed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	session := connectRegistry(t, registry)
+	info := call(t, session, "workspace", map[string]any{"cwd": "repo"}).StructuredContent.(map[string]any)
+	if info["is_git_repo"] != true || info["repo_root"] != repo || info["git_dirty"] != true || info["git_head"] == "" {
+		t.Fatalf("workspace missing git state: %#v", info)
+	}
+	changed := info["git_changed_files"].([]any)
+	if len(changed) != 1 || changed[0] != "tracked.txt" {
+		t.Fatalf("unexpected changed files: %#v", changed)
+	}
+	if info["environment_policy"] != "inherit" {
+		t.Fatalf("unexpected environment policy: %#v", info)
+	}
+
+	doctor := call(t, session, "doctor", map[string]any{"cwd": "repo"}).StructuredContent.(map[string]any)
+	if doctor["mcp_sdk_version"] == "" || doctor["mcp_protocol_version"] == "" || doctor["environment_policy"] != "inherit" {
+		t.Fatalf("unexpected doctor metadata: %#v", doctor)
+	}
+	checks := doctor["checks"].([]any)
+	if len(checks) == 0 {
+		t.Fatalf("doctor returned no checks: %#v", doctor)
 	}
 }
 
@@ -568,22 +655,22 @@ func TestReadWriteArchiveSQLiteURLAndInternalTargets(t *testing.T) {
 func TestTodoPhaseMutationsAreAtomic(t *testing.T) {
 	registry, _ := testRegistry(t)
 	session := connectRegistry(t, registry)
-	created := call(t, session, "todo", map[string]any{"op": "init", "list": []any{
+	created := call(t, session, "todo_update", map[string]any{"action": "init", "list": []any{
 		map[string]any{"phase": "Build", "items": []any{"Wire tools", "Run tests"}},
 	}}).StructuredContent.(map[string]any)
 	if created["status"] != "active" || created["updated_at"] == "" || !strings.Contains(created["summary"].(string), "Wire tools") {
 		t.Fatalf("unexpected todo init: %#v", created)
 	}
-	call(t, session, "todo", map[string]any{"op": "start", "task": "Wire"})
-	done := call(t, session, "todo", map[string]any{"op": "done", "task": "Wire"}).StructuredContent.(map[string]any)
+	call(t, session, "todo_update", map[string]any{"action": "start", "task": "Wire"})
+	done := call(t, session, "todo_update", map[string]any{"action": "done", "task": "Wire"}).StructuredContent.(map[string]any)
 	if len(done["completed_tasks"].([]any)) != 1 {
 		t.Fatalf("missing completed transition: %#v", done)
 	}
-	rejected := call(t, session, "todo", map[string]any{"op": "done", "task": "missing"}).StructuredContent.(map[string]any)
+	rejected := call(t, session, "todo_update", map[string]any{"action": "done", "task": "missing"}).StructuredContent.(map[string]any)
 	if rejected["applied"] != false || rejected["status"] != "rejected" || rejected["error"].(map[string]any)["code"] != "missing_task" {
 		t.Fatalf("missing task should be recoverable structured rejection: %#v", rejected)
 	}
-	view := call(t, session, "todo", map[string]any{"op": "view"}).StructuredContent.(map[string]any)
+	view := call(t, session, "todo_view", map[string]any{}).StructuredContent.(map[string]any)
 	if !strings.Contains(view["summary"].(string), "Wire tools") || !strings.Contains(view["summary"].(string), "Run tests") {
 		t.Fatalf("todo state lost after failed mutation: %#v", view)
 	}
@@ -592,7 +679,7 @@ func TestTodoPhaseMutationsAreAtomic(t *testing.T) {
 func TestTodoInitAutoMergesDuplicatePhasesAndReportsWarnings(t *testing.T) {
 	registry, _ := testRegistry(t)
 	session := connectRegistry(t, registry)
-	created := call(t, session, "todo", map[string]any{"op": "init", "list": []any{
+	created := call(t, session, "todo_update", map[string]any{"action": "init", "list": []any{
 		map[string]any{"phase": "Implement", "items": []any{"Wire API", "Run tests"}},
 		map[string]any{"phase": "Implement", "items": []any{"Run tests", "Update docs"}},
 	}}).StructuredContent.(map[string]any)
@@ -614,16 +701,16 @@ func TestTodoInitAutoMergesDuplicatePhasesAndReportsWarnings(t *testing.T) {
 func TestTodoSetReplacesListWithOpenCodeStyleTodos(t *testing.T) {
 	registry, _ := testRegistry(t)
 	session := connectRegistry(t, registry)
-	set := call(t, session, "todo", map[string]any{"op": "set", "todos": []any{
+	set := call(t, session, "todo_update", map[string]any{"action": "set", "todos": []any{
 		map[string]any{"content": "Inspect todo design", "status": "in_progress", "priority": "high", "phase": "Inspect"},
 		map[string]any{"content": "Implement set op", "status": "pending", "priority": "medium", "phase": "Implement"},
 		map[string]any{"content": "Implement set op", "status": "pending", "priority": "medium", "phase": "Implement"},
-		map[string]any{"content": "Run tests", "status": "done", "priority": "low", "phase": "Validate"},
+		map[string]any{"content": "Run tests", "status": "completed", "priority": "low", "phase": "Validate"},
 	}}).StructuredContent.(map[string]any)
 	if set["applied"] != true || set["status"] != "active" {
 		t.Fatalf("todo set should apply: %#v", set)
 	}
-	if !strings.Contains(fmt.Sprint(set["warnings"]), "removed duplicate task") || !strings.Contains(fmt.Sprint(set["warnings"]), "normalized todo status done to completed") {
+	if !strings.Contains(fmt.Sprint(set["warnings"]), "removed duplicate task") {
 		t.Fatalf("expected set warnings: %#v", set)
 	}
 	todos := set["todos"].([]any)
@@ -637,7 +724,7 @@ func TestTodoSetReplacesListWithOpenCodeStyleTodos(t *testing.T) {
 	if !strings.Contains(set["summary"].(string), "Validate") || !strings.Contains(set["summary"].(string), "Run tests") {
 		t.Fatalf("phase summary missing set todos: %#v", set)
 	}
-	set2 := call(t, session, "todo", map[string]any{"op": "set", "todos": []any{
+	set2 := call(t, session, "todo_update", map[string]any{"action": "set", "todos": []any{
 		map[string]any{"content": "Only task", "status": "pending", "priority": "low"},
 	}}).StructuredContent.(map[string]any)
 	if len(set2["todos"].([]any)) != 1 || !strings.Contains(set2["summary"].(string), "Only task") || strings.Contains(set2["summary"].(string), "Inspect todo design") {
@@ -648,37 +735,31 @@ func TestTodoSetReplacesListWithOpenCodeStyleTodos(t *testing.T) {
 func TestTodoValidationFailuresReturnModelGuidance(t *testing.T) {
 	registry, _ := testRegistry(t)
 	session := connectRegistry(t, registry)
-	invalid := call(t, session, "todo", map[string]any{"op": "wat"}).StructuredContent.(map[string]any)
-	if invalid["applied"] != false || invalid["status"] != "rejected" || invalid["error"].(map[string]any)["code"] != "invalid_op" {
-		t.Fatalf("invalid op should be structured rejection: %#v", invalid)
-	}
-	emptyItem := call(t, session, "todo", map[string]any{"op": "append", "items": []any{""}}).StructuredContent.(map[string]any)
+	callError(t, session, "todo_update", map[string]any{"action": "wat"})
+	emptyItem := call(t, session, "todo_update", map[string]any{"action": "append", "items": []any{""}}).StructuredContent.(map[string]any)
 	if emptyItem["applied"] != false || emptyItem["error"].(map[string]any)["code"] != "empty_item" || emptyItem["error"].(map[string]any)["hint"] == "" {
 		t.Fatalf("empty item should include recoverable guidance: %#v", emptyItem)
 	}
-	badStatus := call(t, session, "todo", map[string]any{"op": "set", "todos": []any{map[string]any{"content": "Task", "status": "later", "priority": "high"}}}).StructuredContent.(map[string]any)
-	if badStatus["applied"] != false || badStatus["error"].(map[string]any)["code"] != "invalid_status" {
-		t.Fatalf("bad status should include recoverable guidance: %#v", badStatus)
-	}
+	callError(t, session, "todo_update", map[string]any{"action": "set", "todos": []any{map[string]any{"content": "Task", "status": "later", "priority": "high"}}})
 }
 
 func TestTodoPersistsAcrossRegistryRestart(t *testing.T) {
 	root := t.TempDir()
 	stateDir := t.TempDir()
 	first := connectRegistry(t, testPersistentRegistry(t, root, stateDir))
-	call(t, first, "todo", map[string]any{"op": "init", "list": []any{
+	call(t, first, "todo_update", map[string]any{"action": "init", "list": []any{
 		map[string]any{"phase": "Persist", "items": []any{"Save todos"}},
 	}})
 	_ = first.Close()
 	second := connectRegistry(t, testPersistentRegistry(t, root, stateDir))
-	view := call(t, second, "todo", map[string]any{"op": "view"}).StructuredContent.(map[string]any)
+	view := call(t, second, "todo_view", map[string]any{}).StructuredContent.(map[string]any)
 	if !strings.Contains(view["summary"].(string), "Save todos") {
 		t.Fatalf("todo did not persist: %#v", view)
 	}
-	call(t, second, "todo", map[string]any{"op": "archive"})
+	call(t, second, "todo_update", map[string]any{"action": "archive"})
 	_ = second.Close()
 	third := connectRegistry(t, testPersistentRegistry(t, root, stateDir))
-	archived := call(t, third, "todo", map[string]any{"op": "view"}).StructuredContent.(map[string]any)
+	archived := call(t, third, "todo_view", map[string]any{}).StructuredContent.(map[string]any)
 	if archived["status"] != "archived" || strings.Contains(archived["summary"].(string), "Save todos") {
 		t.Fatalf("archived todo should not reload active tasks: %#v", archived)
 	}
@@ -703,25 +784,25 @@ func TestTodoScopesToGitReposUnderWorkspaceRoot(t *testing.T) {
 	}
 
 	first := connectRegistry(t, testPersistentRegistry(t, root, stateDir))
-	call(t, first, "todo", map[string]any{"cwd": "repo-a", "op": "init", "list": []any{
+	call(t, first, "todo_update", map[string]any{"cwd": "repo-a", "action": "init", "list": []any{
 		map[string]any{"phase": "Repo A", "items": []any{"Fix alpha"}},
 	}})
-	call(t, first, "todo", map[string]any{"cwd": "repo-b", "op": "init", "list": []any{
+	call(t, first, "todo_update", map[string]any{"cwd": "repo-b", "action": "init", "list": []any{
 		map[string]any{"phase": "Repo B", "items": []any{"Fix beta"}},
 	}})
 
-	viewA := call(t, first, "todo", map[string]any{"cwd": "repo-a", "op": "view"}).StructuredContent.(map[string]any)
+	viewA := call(t, first, "todo_view", map[string]any{"cwd": "repo-a"}).StructuredContent.(map[string]any)
 	if !strings.Contains(viewA["summary"].(string), "Fix alpha") || strings.Contains(viewA["summary"].(string), "Fix beta") {
 		t.Fatalf("repo-a todo leaked or lost: %#v", viewA)
 	}
-	viewB := call(t, first, "todo", map[string]any{"cwd": "repo-b", "op": "view"}).StructuredContent.(map[string]any)
+	viewB := call(t, first, "todo_view", map[string]any{"cwd": "repo-b"}).StructuredContent.(map[string]any)
 	if !strings.Contains(viewB["summary"].(string), "Fix beta") || strings.Contains(viewB["summary"].(string), "Fix alpha") {
 		t.Fatalf("repo-b todo leaked or lost: %#v", viewB)
 	}
 	_ = first.Close()
 
 	second := connectRegistry(t, testPersistentRegistry(t, root, stateDir))
-	reloadedA := call(t, second, "todo", map[string]any{"cwd": "repo-a", "op": "view"}).StructuredContent.(map[string]any)
+	reloadedA := call(t, second, "todo_view", map[string]any{"cwd": "repo-a"}).StructuredContent.(map[string]any)
 	if !strings.Contains(reloadedA["summary"].(string), "Fix alpha") || strings.Contains(reloadedA["summary"].(string), "Fix beta") {
 		t.Fatalf("repo-a todo did not persist independently: %#v", reloadedA)
 	}
@@ -731,7 +812,7 @@ func TestPlanTool(t *testing.T) {
 	registry, _ := testRegistry(t)
 	session := connectRegistry(t, registry)
 
-	plan := call(t, session, "plan", map[string]any{
+	plan := call(t, session, "plan_draft", map[string]any{
 		"task":        "Improve planning",
 		"evidence":    []any{"PROMPT.md read", "tools.go inspected"},
 		"constraints": []any{"tool budget under 30"},
@@ -745,7 +826,7 @@ func TestPlanTool(t *testing.T) {
 func TestPlanBuildModeGatesMutatingTools(t *testing.T) {
 	registry, _ := testRegistry(t)
 	session := connectRegistry(t, registry)
-	started := call(t, session, "plan", map[string]any{"op": "start", "task": "Gate mutations", "evidence": []any{"test request"}}).StructuredContent.(map[string]any)
+	started := call(t, session, "plan_control", map[string]any{"action": "start", "task": "Gate mutations", "evidence": []any{"test request"}}).StructuredContent.(map[string]any)
 	if started["mode"] != "plan" || started["status"] != "draft" || started["plan_id"] == "" {
 		t.Fatalf("unexpected started plan: %#v", started)
 	}
@@ -763,17 +844,17 @@ func TestPlanBuildModeGatesMutatingTools(t *testing.T) {
 	call(t, session, "search", map[string]any{"path": outside, "query": "plan mode"})
 	callError(t, session, "write", map[string]any{"path": "blocked.txt", "content": "no"})
 	callError(t, session, "write", map[string]any{"path": filepath.Join(outside, "blocked.txt"), "content": "no"})
-	callError(t, session, "todo", map[string]any{"op": "set", "todos": []any{map[string]any{"content": "blocked", "status": "pending"}}})
-	view := call(t, session, "todo", map[string]any{"op": "view"}).StructuredContent.(map[string]any)
+	callError(t, session, "todo_update", map[string]any{"action": "set", "todos": []any{map[string]any{"content": "blocked", "status": "pending"}}})
+	view := call(t, session, "todo_view", map[string]any{}).StructuredContent.(map[string]any)
 	if view["status"] != "active" {
 		t.Fatalf("todo view should remain available: %#v", view)
 	}
 	callError(t, session, "bash", map[string]any{"command": "true"})
-	approved := call(t, session, "plan", map[string]any{"op": "approve", "plan_id": started["plan_id"]}).StructuredContent.(map[string]any)
+	approved := call(t, session, "plan_control", map[string]any{"action": "approve", "plan_id": started["plan_id"]}).StructuredContent.(map[string]any)
 	if approved["mode"] != "plan" || approved["status"] != "approved" || approved["approved_at"] == "" {
 		t.Fatalf("unexpected approved plan: %#v", approved)
 	}
-	built := call(t, session, "plan", map[string]any{"op": "build", "plan_id": started["plan_id"]}).StructuredContent.(map[string]any)
+	built := call(t, session, "plan_control", map[string]any{"action": "build", "plan_id": started["plan_id"]}).StructuredContent.(map[string]any)
 	if built["mode"] != "build" || built["status"] != "building" || built["built_at"] == "" {
 		t.Fatalf("unexpected build plan: %#v", built)
 	}
@@ -808,11 +889,11 @@ func TestPromptContainsCoordinationGuidance(t *testing.T) {
 func TestLSPStatusCapabilitiesAndDiagnostics(t *testing.T) {
 	registry, root := testRegistry(t)
 	session := connectRegistry(t, registry)
-	status := call(t, session, "lsp", map[string]any{"action": "status"}).StructuredContent.(map[string]any)
+	status := call(t, session, "lsp_inspect", map[string]any{"action": "status"}).StructuredContent.(map[string]any)
 	if status["success"] != true || len(status["servers"].([]any)) == 0 {
 		t.Fatalf("unexpected lsp status: %#v", status)
 	}
-	caps := call(t, session, "lsp", map[string]any{"action": "capabilities"}).StructuredContent.(map[string]any)
+	caps := call(t, session, "lsp_inspect", map[string]any{"action": "capabilities"}).StructuredContent.(map[string]any)
 	if caps["success"] != true || len(caps["capabilities"].([]any)) == 0 {
 		t.Fatalf("unexpected lsp capabilities: %#v", caps)
 	}
@@ -822,11 +903,11 @@ func TestLSPStatusCapabilitiesAndDiagnostics(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/test\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	diags := call(t, session, "lsp", map[string]any{"action": "diagnostics", "file": "main.go", "timeout": 10000}).StructuredContent.(map[string]any)
+	diags := call(t, session, "lsp_inspect", map[string]any{"action": "diagnostics", "file": "main.go", "timeout": 10000}).StructuredContent.(map[string]any)
 	if diags["action"] != "diagnostics" {
 		t.Fatalf("unexpected lsp diagnostics: %#v", diags)
 	}
-	callError(t, session, "lsp", map[string]any{"action": "diagnostics", "file": "missing.go"})
+	callError(t, session, "lsp_inspect", map[string]any{"action": "diagnostics", "file": "missing.go"})
 }
 
 func TestAstToolsUseRealAstGrepBackendWhenAvailable(t *testing.T) {
@@ -840,9 +921,9 @@ func TestAstToolsUseRealAstGrepBackendWhenAvailable(t *testing.T) {
 	if !strings.Contains(grep["output"].(string), "console.log") {
 		t.Fatalf("unexpected ast_grep output: %#v", grep)
 	}
-	preview := call(t, session, "ast_edit", map[string]any{"ops": []any{map[string]any{"pat": "console.log($$$ARGS)", "out": "logger.info($$$ARGS)"}}, "paths": []any{"main.js"}}).StructuredContent.(map[string]any)
+	preview := call(t, session, "ast_preview", map[string]any{"ops": []any{map[string]any{"pat": "console.log($$$ARGS)", "out": "logger.info($$$ARGS)"}}, "paths": []any{"main.js"}}).StructuredContent.(map[string]any)
 	if preview["applied"] != false {
-		t.Fatalf("ast_edit preview applied unexpectedly: %#v", preview)
+		t.Fatalf("ast_preview applied unexpectedly: %#v", preview)
 	}
 }
 
@@ -871,20 +952,20 @@ func TestBashCWDAndJobLifecycle(t *testing.T) {
 	}
 	waitForJob(t, session, promoted["session_id"].(string), "end")
 
-	started := call(t, session, "job", map[string]any{"action": "start", "cwd": "one", "command": "cat"}).StructuredContent.(map[string]any)
+	started := call(t, session, "job_control", map[string]any{"action": "start", "cwd": "one", "command": "cat"}).StructuredContent.(map[string]any)
 	start := started["started"].(map[string]any)
 	id := start["session_id"].(string)
-	call(t, session, "job", map[string]any{"action": "write", "id": id, "input": "hello\n", "close_after": true})
+	call(t, session, "job_control", map[string]any{"action": "write", "id": id, "input": "hello\n", "close_after": true})
 	waitForJob(t, session, id, "hello")
-	listed := call(t, session, "job", map[string]any{"action": "list"}).StructuredContent.(map[string]any)
+	listed := call(t, session, "job_status", map[string]any{"action": "list"}).StructuredContent.(map[string]any)
 	if listed["count"].(float64) < 1 {
 		t.Fatalf("job list empty: %#v", listed)
 	}
-	call(t, session, "job", map[string]any{"action": "forget", "id": id})
+	call(t, session, "job_control", map[string]any{"action": "forget", "id": id})
 
-	cancelled := call(t, session, "job", map[string]any{"action": "start", "cwd": "one", "command": "sleep 5"}).StructuredContent.(map[string]any)
+	cancelled := call(t, session, "job_control", map[string]any{"action": "start", "cwd": "one", "command": "sleep 5"}).StructuredContent.(map[string]any)
 	cancelID := cancelled["started"].(map[string]any)["session_id"].(string)
-	call(t, session, "job", map[string]any{"action": "cancel", "id": cancelID})
+	call(t, session, "job_control", map[string]any{"action": "cancel", "id": cancelID})
 }
 
 func hashlineFor(t *testing.T, content, needle string) (int, string) {
@@ -908,7 +989,7 @@ func waitForJob(t *testing.T, session *sdkmcp.ClientSession, id, wantOutput stri
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		value := call(t, session, "job", map[string]any{"action": "poll", "id": id, "cursor": 0}).StructuredContent.(map[string]any)
+		value := call(t, session, "job_status", map[string]any{"action": "poll", "id": id, "cursor": 0}).StructuredContent.(map[string]any)
 		poll := value["poll"].(map[string]any)
 		if poll["status"] != "running" {
 			if poll["status"] != "succeeded" || !strings.Contains(poll["output"].(string), wantOutput) {

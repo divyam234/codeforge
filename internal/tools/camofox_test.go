@@ -234,8 +234,9 @@ func TestBrowserAdvertisedSchemasAreFocusedAndTyped(t *testing.T) {
 	assertSchemaValue(t, toolsByName["browser_navigate"].InputSchema, []string{"properties", "action", "enum"}, []any{"goto", "back", "forward", "refresh"})
 	assertSchemaValue(t, toolsByName["browser_act"].InputSchema, []string{"properties", "action", "enum"}, []any{"wait", "click", "type", "press", "scroll"})
 	assertSchemaValue(t, toolsByName["browser_inspect"].InputSchema, []string{"properties", "kind", "enum"}, []any{"links", "images", "downloads", "stats"})
-	assertSchemaProperties(t, toolsByName["browser_snapshot"].OutputSchema, []string{"url", "snapshot", "refsCount", "truncated", "totalChars", "hasMore", "nextOffset"}, nil)
-	assertSchemaProperties(t, toolsByName["browser_screenshot"].OutputSchema, []string{"screenshot"}, nil)
+	assertSchemaProperties(t, toolsByName["browser_snapshot"].OutputSchema, []string{"status", "summary", "warnings", "truncated", "result"}, []string{"status", "result"})
+	assertSchemaPropertiesAt(t, toolsByName["browser_snapshot"].OutputSchema, []string{"properties", "result"}, []string{"url", "snapshot", "refsCount", "truncated", "totalChars", "hasMore", "nextOffset"}, nil)
+	assertSchemaPropertiesAt(t, toolsByName["browser_screenshot"].OutputSchema, []string{"properties", "result"}, []string{"screenshot"}, nil)
 	assertSchemaProperties(t, toolsByName["browser_import_cookies"].InputSchema, []string{"cookies"}, []string{"cookies"})
 	assertSchemaValue(t, toolsByName["browser_snapshot"].InputSchema, []string{"properties", "format", "enum"}, []any{"text", "json"})
 	assertSchemaValue(t, toolsByName["browser_snapshot"].InputSchema, []string{"properties", "includeScreenshot", "enum"}, []any{"true", "false"})
@@ -298,6 +299,53 @@ func assertSchemaProperties(t *testing.T, schema any, wantProperties, wantRequir
 	for _, name := range wantRequired {
 		if !required[name] {
 			t.Fatalf("schema missing required field %q: %s", name, raw)
+		}
+	}
+}
+
+func assertSchemaPropertiesAt(t *testing.T, schema any, path, wantProperties, wantRequired []string) {
+	t.Helper()
+	raw, err := json.Marshal(schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var value any
+	if err := json.Unmarshal(raw, &value); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range path {
+		object, ok := value.(map[string]any)
+		if !ok {
+			t.Fatalf("schema path %v is not an object in %s", path, raw)
+		}
+		value = object[key]
+	}
+	decoded, ok := value.(map[string]any)
+	if !ok {
+		t.Fatalf("schema path %v is not an object in %s", path, raw)
+	}
+	properties, _ := decoded["properties"].(map[string]any)
+	if len(properties) != len(wantProperties) {
+		t.Fatalf("schema properties at %v = %v, want exactly %v; schema=%s", path, mapKeys(properties), wantProperties, raw)
+	}
+	for _, name := range wantProperties {
+		if _, ok := properties[name]; !ok {
+			t.Fatalf("schema at %v missing property %q: %s", path, name, raw)
+		}
+	}
+	requiredValues, _ := decoded["required"].([]any)
+	required := make(map[string]bool, len(requiredValues))
+	for _, item := range requiredValues {
+		if name, ok := item.(string); ok {
+			required[name] = true
+		}
+	}
+	if len(required) != len(wantRequired) {
+		t.Fatalf("schema required at %v = %v, want %v; schema=%s", path, mapKeysBool(required), wantRequired, raw)
+	}
+	for _, name := range wantRequired {
+		if !required[name] {
+			t.Fatalf("schema at %v missing required field %q: %s", path, name, raw)
 		}
 	}
 }

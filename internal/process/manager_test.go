@@ -1,6 +1,7 @@
 package process
 
 import (
+	"os"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -20,7 +21,12 @@ func testShell() string {
 
 func newTestManager(t *testing.T, policy string, maxOutput int) *Manager {
 	t.Helper()
-	return NewManager(t.TempDir(), policy, map[string]struct{}{"printf": {}, "sh": {}}, testShell(), 3, maxOutput, 2*time.Second)
+	return newTestManagerWithEnvPolicy(t, policy, maxOutput, "inherit", nil)
+}
+
+func newTestManagerWithEnvPolicy(t *testing.T, policy string, maxOutput int, environmentPolicy string, allowedEnvironment map[string]struct{}) *Manager {
+	t.Helper()
+	return NewManager(t.TempDir(), policy, map[string]struct{}{"printf": {}, "sh": {}}, testShell(), 3, maxOutput, 2*time.Second, environmentPolicy, allowedEnvironment)
 }
 
 func waitFinished(t *testing.T, m *Manager, id string) PollResult {
@@ -83,6 +89,38 @@ func TestDirectArgvEnvironmentAndBaseDirectory(t *testing.T) {
 	result, err := m.Run(StartRequest{Argv: []string{"sh", "-c", "printf '%s' \"$VALUE\""}, Environment: map[string]string{"VALUE": "ok"}}, time.Second)
 	if err != nil || result.Output != "ok" {
 		t.Fatalf("unexpected result: %+v, %v", result, err)
+	}
+}
+
+func TestEnvironmentPolicies(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX command")
+	}
+	t.Setenv("CODEFORGE_TEST_SECRET", "host")
+
+	inherit := newTestManagerWithEnvPolicy(t, "unrestricted", 1<<20, "inherit", nil)
+	result, err := inherit.Run(StartRequest{Command: `printf '%s' "$CODEFORGE_TEST_SECRET"`}, time.Second)
+	if err != nil || result.Output != "host" {
+		t.Fatalf("inherit environment = %+v, %v", result, err)
+	}
+
+	clean := newTestManagerWithEnvPolicy(t, "unrestricted", 1<<20, "clean", nil)
+	result, err = clean.Run(StartRequest{Command: `printf '%s|%s' "$CODEFORGE_TEST_SECRET" "$VALUE"`, Environment: map[string]string{"VALUE": "custom"}}, time.Second)
+	if err != nil || result.Output != "|custom" {
+		t.Fatalf("clean environment = %+v, %v", result, err)
+	}
+
+	allowed := map[string]struct{}{"CODEFORGE_TEST_SECRET": {}}
+	allowlist := newTestManagerWithEnvPolicy(t, "unrestricted", 1<<20, "allowlist", allowed)
+	result, err = allowlist.Run(StartRequest{Command: `printf '%s' "$CODEFORGE_TEST_SECRET"`}, time.Second)
+	if err != nil || result.Output != "host" {
+		t.Fatalf("allowlist environment = %+v, %v", result, err)
+	}
+	if got := allowlist.AllowedEnvironment(); len(got) != 1 || got[0] != "CODEFORGE_TEST_SECRET" {
+		t.Fatalf("allowed environment = %#v", got)
+	}
+	if os.Getenv("CODEFORGE_TEST_SECRET") != "host" {
+		t.Fatal("test environment unexpectedly changed")
 	}
 }
 

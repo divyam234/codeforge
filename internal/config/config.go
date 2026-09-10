@@ -17,6 +17,9 @@ type Config struct {
 	StateDir              string
 	CommandPolicy         string
 	AllowedCommands       map[string]struct{}
+	EnvironmentPolicy     string
+	AllowedEnvironment    map[string]struct{}
+	AnnotationProfile     string
 	Shell                 string
 	AllowDelete           bool
 	MaxFileBytes          int64
@@ -29,6 +32,7 @@ type Config struct {
 	HTTPAddress           string
 	APIKey                string
 	PublicURL             string
+	SkillsDir             string
 	CamofoxURL            string
 	CamofoxAPIKey         string
 	CamofoxUserID         string
@@ -62,10 +66,53 @@ func Load() (Config, error) {
 	if policy != "unrestricted" && policy != "allowlist" {
 		return Config{}, errors.New("CODEFORGE_COMMAND_POLICY must be unrestricted or allowlist")
 	}
+	environmentPolicy := strings.ToLower(env("CODEFORGE_ENV_POLICY", "inherit"))
+	if environmentPolicy != "inherit" && environmentPolicy != "clean" && environmentPolicy != "allowlist" {
+		return Config{}, errors.New("CODEFORGE_ENV_POLICY must be inherit, clean, or allowlist")
+	}
+	annotationProfile := strings.ToLower(env("CODEFORGE_ANNOTATION_PROFILE", "sandbox-open"))
+	if annotationProfile != "sandbox-open" && annotationProfile != "accurate" {
+		return Config{}, errors.New("CODEFORGE_ANNOTATION_PROFILE must be sandbox-open or accurate")
+	}
 
-	yieldMS := envInt("CODEFORGE_FOREGROUND_YIELD_MS", 10_000)
+	yieldMS, err := envIntStrict("CODEFORGE_FOREGROUND_YIELD_MS", 10_000)
+	if err != nil {
+		return Config{}, err
+	}
 	if yieldMS > 30_000 {
 		return Config{}, errors.New("CODEFORGE_FOREGROUND_YIELD_MS cannot exceed 30000")
+	}
+	allowDelete, err := envBoolStrict("CODEFORGE_ALLOW_DELETE", true)
+	if err != nil {
+		return Config{}, err
+	}
+	maxFileBytes, err := envIntStrict("CODEFORGE_MAX_FILE_BYTES", 4<<20)
+	if err != nil {
+		return Config{}, err
+	}
+	maxSearchResults, err := envIntStrict("CODEFORGE_MAX_SEARCH_RESULTS", 300)
+	if err != nil {
+		return Config{}, err
+	}
+	maxTreeEntries, err := envIntStrict("CODEFORGE_MAX_TREE_ENTRIES", 3000)
+	if err != nil {
+		return Config{}, err
+	}
+	maxConcurrentProcess, err := envIntStrict("CODEFORGE_MAX_CONCURRENT_PROCESSES", 4)
+	if err != nil {
+		return Config{}, err
+	}
+	maxProcessOutput, err := envIntStrict("CODEFORGE_MAX_PROCESS_OUTPUT_BYTES", 8<<20)
+	if err != nil {
+		return Config{}, err
+	}
+	processTimeoutSeconds, err := envIntStrict("CODEFORGE_PROCESS_TIMEOUT_SECONDS", 600)
+	if err != nil {
+		return Config{}, err
+	}
+	camofoxTimeoutSeconds, err := envIntStrict("CODEFORGE_CAMOFOX_TIMEOUT_SECONDS", 60)
+	if err != nil {
+		return Config{}, err
 	}
 
 	stateDir := strings.TrimSpace(os.Getenv("CODEFORGE_STATE_DIR"))
@@ -81,6 +128,11 @@ func Load() (Config, error) {
 		}
 	}
 
+	skillsDir, err := optionalDirectory("CODEFORGE_SKILLS_DIR")
+	if err != nil {
+		return Config{}, err
+	}
+
 	publicURL := strings.TrimRight(strings.TrimSpace(os.Getenv("CODEFORGE_PUBLIC_URL")), "/")
 	apiKey := strings.TrimSpace(os.Getenv("CODEFORGE_API_KEY"))
 	if publicURL != "" && apiKey == "" {
@@ -92,23 +144,27 @@ func Load() (Config, error) {
 		StateDir:              stateDir,
 		CommandPolicy:         policy,
 		AllowedCommands:       commandSet(env("CODEFORGE_ALLOWED_COMMANDS", "go,git,rg,gofmt,goimports,golangci-lint,staticcheck,make,just,cargo,rustc,npm,npx,pnpm,yarn,node,python,python3,pytest")),
+		EnvironmentPolicy:     environmentPolicy,
+		AllowedEnvironment:    commandSet(env("CODEFORGE_ENV_ALLOWLIST", "PATH,HOME,USER,LOGNAME,SHELL,TMPDIR,TEMP,TMP,LANG,LC_ALL")),
+		AnnotationProfile:     annotationProfile,
 		Shell:                 env("CODEFORGE_SHELL", defaultShell()),
-		AllowDelete:           envBool("CODEFORGE_ALLOW_DELETE", true),
-		MaxFileBytes:          int64(envInt("CODEFORGE_MAX_FILE_BYTES", 4<<20)),
-		MaxSearchResults:      envInt("CODEFORGE_MAX_SEARCH_RESULTS", 300),
-		MaxTreeEntries:        envInt("CODEFORGE_MAX_TREE_ENTRIES", 3000),
-		MaxConcurrentProcess:  envInt("CODEFORGE_MAX_CONCURRENT_PROCESSES", 4),
-		MaxProcessOutput:      envInt("CODEFORGE_MAX_PROCESS_OUTPUT_BYTES", 8<<20),
-		DefaultProcessTimeout: time.Duration(envInt("CODEFORGE_PROCESS_TIMEOUT_SECONDS", 600)) * time.Second,
+		AllowDelete:           allowDelete,
+		MaxFileBytes:          int64(maxFileBytes),
+		MaxSearchResults:      maxSearchResults,
+		MaxTreeEntries:        maxTreeEntries,
+		MaxConcurrentProcess:  maxConcurrentProcess,
+		MaxProcessOutput:      maxProcessOutput,
+		DefaultProcessTimeout: time.Duration(processTimeoutSeconds) * time.Second,
 		ForegroundYield:       time.Duration(yieldMS) * time.Millisecond,
 		HTTPAddress:           env("CODEFORGE_HTTP_ADDRESS", ":8080"),
 		APIKey:                apiKey,
 		PublicURL:             publicURL,
+		SkillsDir:             skillsDir,
 		CamofoxURL:            env("CODEFORGE_CAMOFOX_URL", "http://localhost:9377"),
 		CamofoxAPIKey:         strings.TrimSpace(os.Getenv("CODEFORGE_CAMOFOX_API_KEY")),
 		CamofoxUserID:         env("CODEFORGE_CAMOFOX_USER_ID", "codeforge"),
 		CamofoxSessionKey:     env("CODEFORGE_CAMOFOX_SESSION_KEY", "default"),
-		CamofoxTimeout:        time.Duration(envInt("CODEFORGE_CAMOFOX_TIMEOUT_SECONDS", 60)) * time.Second,
+		CamofoxTimeout:        time.Duration(camofoxTimeoutSeconds) * time.Second,
 	}, nil
 }
 
@@ -136,28 +192,54 @@ func env(key, fallback string) string {
 	return fallback
 }
 
-func envBool(key string, fallback bool) bool {
+func envBoolStrict(key string, fallback bool) (bool, error) {
 	value := strings.TrimSpace(os.Getenv(key))
 	if value == "" {
-		return fallback
+		return fallback, nil
 	}
 	parsed, err := strconv.ParseBool(value)
 	if err != nil {
-		return fallback
+		return false, fmt.Errorf("%s must be a boolean: %w", key, err)
 	}
-	return parsed
+	return parsed, nil
 }
 
-func envInt(key string, fallback int) int {
+func envIntStrict(key string, fallback int) (int, error) {
 	value := strings.TrimSpace(os.Getenv(key))
 	if value == "" {
-		return fallback
+		return fallback, nil
 	}
 	parsed, err := strconv.Atoi(value)
-	if err != nil || parsed <= 0 {
-		return fallback
+	if err != nil {
+		return 0, fmt.Errorf("%s must be a positive integer: %w", key, err)
 	}
-	return parsed
+	if parsed <= 0 {
+		return 0, fmt.Errorf("%s must be a positive integer", key)
+	}
+	return parsed, nil
+}
+
+func optionalDirectory(key string) (string, error) {
+	value := strings.TrimSpace(os.Getenv(key))
+	if value == "" {
+		return "", nil
+	}
+	abs, err := filepath.Abs(value)
+	if err != nil {
+		return "", fmt.Errorf("resolve %s: %w", key, err)
+	}
+	abs, err = filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", fmt.Errorf("resolve %s symlinks: %w", key, err)
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", key, err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("%s must be a directory", key)
+	}
+	return abs, nil
 }
 
 func splitCSV(value string) []string {
