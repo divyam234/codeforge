@@ -41,7 +41,10 @@ func run() int {
 		logger.Error("configuration error", "error", err)
 		return 2
 	}
-	camofox, err := tools.NewCamofoxClient(cfg.CamofoxURL, cfg.CamofoxAPIKey, cfg.CamofoxUserID, cfg.CamofoxSessionKey, cfg.CamofoxTimeout)
+	camofox, err := tools.NewCamofoxClient(tools.CamofoxClientConfig{
+		URL: cfg.CamofoxURL, AccessKey: cfg.CamofoxAccessKey, APIKey: cfg.CamofoxAPIKey, AdminKey: cfg.CamofoxAdminKey,
+		UserID: cfg.CamofoxUserID, SessionKey: cfg.CamofoxSessionKey, Timeout: cfg.CamofoxTimeout,
+	})
 	if err != nil {
 		logger.Error("CamoFox configuration error", "error", err)
 		return 2

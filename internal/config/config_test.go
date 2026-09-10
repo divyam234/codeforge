@@ -15,6 +15,9 @@ func TestLoadStdioConfiguration(t *testing.T) {
 	t.Setenv("CODEFORGE_COMMAND_POLICY", "unrestricted")
 	t.Setenv("CODEFORGE_FOREGROUND_YIELD_MS", "2500")
 	t.Setenv("CODEFORGE_API_KEY", "test-key")
+	t.Setenv("CODEFORGE_CAMOFOX_ACCESS_KEY", "access-key")
+	t.Setenv("CODEFORGE_CAMOFOX_API_KEY", "camofox-api-key")
+	t.Setenv("CODEFORGE_CAMOFOX_ADMIN_KEY", "admin-key")
 	cfg, err := Load()
 	if err != nil {
 		t.Fatal(err)
@@ -36,6 +39,9 @@ func TestLoadStdioConfiguration(t *testing.T) {
 	}
 	if cfg.CamofoxTimeout != 60*time.Second {
 		t.Fatalf("unexpected CamoFox timeout: %v", cfg.CamofoxTimeout)
+	}
+	if cfg.CamofoxAccessKey != "access-key" || cfg.CamofoxAPIKey != "camofox-api-key" || cfg.CamofoxAdminKey != "admin-key" {
+		t.Fatalf("unexpected CamoFox auth config: access=%q api=%q admin=%q", cfg.CamofoxAccessKey, cfg.CamofoxAPIKey, cfg.CamofoxAdminKey)
 	}
 	if runtime.GOOS != "windows" && cfg.Shell == "" {
 		t.Fatal("default shell missing")

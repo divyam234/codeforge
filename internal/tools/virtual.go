@@ -22,6 +22,8 @@ type VirtualCapabilitySummary struct {
 	Title       string `json:"title"`
 	Description string `json:"description"`
 	ReadOnly    bool   `json:"read_only"`
+	Destructive bool   `json:"destructive"`
+	OpenWorld   bool   `json:"open_world"`
 	ExecuteVia  string `json:"execute_via"`
 }
 
@@ -76,7 +78,8 @@ func addVirtualCapability[In, Out any](r *Registry, spec mcp.ToolSpec, handler f
 	capability := virtualCapability{
 		summary: VirtualCapabilitySummary{
 			URI: virtualCapabilityPrefix + name, Name: name, Title: spec.Title,
-			Description: spec.Description, ReadOnly: spec.ReadOnly, ExecuteVia: executeVia,
+			Description: spec.Description, ReadOnly: spec.ReadOnly, Destructive: spec.Destructive,
+			OpenWorld: spec.OpenWorld, ExecuteVia: executeVia,
 		},
 		schema: schema, resolved: resolved,
 	}

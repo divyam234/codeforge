@@ -239,15 +239,21 @@ Semantic mutations such as rename are intentionally not exposed until CodeForge 
 
 ## Browser Capabilities
 
-CodeForge contains a backend-neutral CamoFox adapter. When CamoFox is configured, focused browser operations are mounted as `cf://browser_*` virtual capabilities rather than advertised as additional top-level MCP tools. Read `cf://` to discover the available browser capabilities and `cf://<name>` for their schemas. The CodeForge server's own Prometheus-style metrics remain exposed separately at `/metrics`.
+CodeForge targets the `jo-inc/camofox-browser` HTTP API and mounts browser operations as `cf://browser_*` virtual capabilities instead of additional top-level MCP tools. Read `cf://` to discover the catalog and annotations (`read_only`, `destructive`, `open_world`), then read `cf://<name>` for the exact input schema. The adapter uses canonical per-tab routes where available; deprecated upstream `/tabs/open`, `/navigate`, and `/snapshot` aliases are covered by their canonical equivalents, while `/act` is used only for behavior with no canonical route such as hover, scroll-into-view, richer waits, and double-click.
 
-Start the separate browser server first:
+Start the browser server separately, for example:
 
 ```bash
-npx @askjo/camofox-browser
+podman run --rm -p 127.0.0.1:9377:9377 \
+  -e CAMOFOX_ACCESS_KEY=access-key \
+  -e CAMOFOX_API_KEY=api-key \
+  -e CAMOFOX_ADMIN_KEY=admin-key \
+  ghcr.io/jo-inc/camofox-browser:latest
 ```
 
-The tools connect to `http://localhost:9377` by default. Configured `userId` and the default `sessionKey` are injected by CodeForge. Browser snapshots expose stable accessibility refs, screenshots appear as MCP image content, and trace ZIP downloads are returned as base64 because MCP has no generic binary content type.
+The adapter covers lifecycle/status and runtime OpenAPI discovery; tab creation/listing/navigation/snapshots/screenshots/interactions/uploads; paginated links, image data, captured downloads and destructive download consumption, tab stats; JavaScript evaluation and structured extraction; cookie import; tab/group/session closure; trace list/download/delete; Prometheus metrics; pressure cleanup preview/apply; persistence storage reset; optional VNC storage export/status; and the YouTube transcript plugin. Screenshots are returned as base64 in structured virtual output, and trace ZIPs are base64 because the virtual capability transport is JSON.
+
+`CODEFORGE_CAMOFOX_ACCESS_KEY` matches jo-inc `CAMOFOX_ACCESS_KEY` and gates ordinary routes. `CODEFORGE_CAMOFOX_API_KEY` matches `CAMOFOX_API_KEY` for sensitive session APIs such as cookie import. `CODEFORGE_CAMOFOX_ADMIN_KEY` matches `CAMOFOX_ADMIN_KEY` and is sent as `x-admin-key` for browser shutdown. The configured `userId` and default `sessionKey` are injected by CodeForge. `/metrics` requires `PROMETHEUS_ENABLED=1`; VNC routes are optional and disabled in the stock image configuration.
 
 ## Runtime State
 
@@ -272,6 +278,10 @@ export CODEFORGE_ANNOTATION_PROFILE=sandbox-open
 # Optional additional skills, one skill directory per immediate child.
 export CODEFORGE_SKILLS_DIR="$HOME/.config/codeforge/skills"
 export CODEFORGE_FOREGROUND_YIELD_MS=10000
+export CODEFORGE_CAMOFOX_URL=http://localhost:9377
+export CODEFORGE_CAMOFOX_ACCESS_KEY=access-key
+export CODEFORGE_CAMOFOX_API_KEY=api-key
+export CODEFORGE_CAMOFOX_ADMIN_KEY=admin-key
 ```
 
 Important settings:
@@ -298,7 +308,9 @@ CODEFORGE_API_KEY
 CODEFORGE_PUBLIC_URL
 CODEFORGE_SKILLS_DIR
 CODEFORGE_CAMOFOX_URL
+CODEFORGE_CAMOFOX_ACCESS_KEY
 CODEFORGE_CAMOFOX_API_KEY
+CODEFORGE_CAMOFOX_ADMIN_KEY
 CODEFORGE_CAMOFOX_USER_ID
 CODEFORGE_CAMOFOX_SESSION_KEY
 CODEFORGE_CAMOFOX_TIMEOUT_SECONDS

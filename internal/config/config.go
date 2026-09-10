@@ -34,7 +34,9 @@ type Config struct {
 	PublicURL             string
 	SkillsDir             string
 	CamofoxURL            string
+	CamofoxAccessKey      string
 	CamofoxAPIKey         string
+	CamofoxAdminKey       string
 	CamofoxUserID         string
 	CamofoxSessionKey     string
 	CamofoxTimeout        time.Duration
@@ -161,7 +163,9 @@ func Load() (Config, error) {
 		PublicURL:             publicURL,
 		SkillsDir:             skillsDir,
 		CamofoxURL:            env("CODEFORGE_CAMOFOX_URL", "http://localhost:9377"),
+		CamofoxAccessKey:      strings.TrimSpace(os.Getenv("CODEFORGE_CAMOFOX_ACCESS_KEY")),
 		CamofoxAPIKey:         strings.TrimSpace(os.Getenv("CODEFORGE_CAMOFOX_API_KEY")),
+		CamofoxAdminKey:       strings.TrimSpace(os.Getenv("CODEFORGE_CAMOFOX_ADMIN_KEY")),
 		CamofoxUserID:         env("CODEFORGE_CAMOFOX_USER_ID", "codeforge"),
 		CamofoxSessionKey:     env("CODEFORGE_CAMOFOX_SESSION_KEY", "default"),
 		CamofoxTimeout:        time.Duration(camofoxTimeoutSeconds) * time.Second,

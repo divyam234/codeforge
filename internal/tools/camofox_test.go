@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -86,7 +87,7 @@ func TestCamofoxSnapshotUsesOpenAPIQueryAndPreservesOutput(t *testing.T) {
 	}
 }
 
-func TestCamofoxTypeUsesClearAndSubmit(t *testing.T) {
+func TestCamofoxTypeUsesJoIncModeDelayAndSubmit(t *testing.T) {
 	t.Parallel()
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -97,8 +98,11 @@ func TestCamofoxTypeUsesClearAndSubmit(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Fatal(err)
 		}
-		if body["clear"] != true || body["submit"] != true || body["text"] != "hello" || body["userId"] != "agent" {
+		if body["mode"] != "keyboard" || body["delay"] != float64(25) || body["submit"] != true || body["pressEnter"] != true || body["text"] != "hello" || body["userId"] != "agent" {
 			t.Fatalf("body = %#v", body)
+		}
+		if _, exists := body["clear"]; exists {
+			t.Fatalf("legacy clear field must not be sent: %#v", body)
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 	}))
@@ -106,7 +110,7 @@ func TestCamofoxTypeUsesClearAndSubmit(t *testing.T) {
 
 	client := newTestCamofoxClient(t, server.URL)
 	_, err := client.typeText(context.Background(), CamofoxTypeInput{
-		CamofoxTabInput: CamofoxTabInput{TabID: "tab-1"}, Text: "hello", Clear: true, Submit: true,
+		CamofoxTabInput: CamofoxTabInput{TabID: "tab-1"}, Text: "hello", Mode: "keyboard", Delay: 25, Submit: true, PressEnter: true,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -118,7 +122,7 @@ func TestCamofoxScreenshotDecodesOpenAPIJSON(t *testing.T) {
 
 	image := []byte("png bytes")
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/tabs/tab-1/screenshot" || r.URL.Query().Get("userId") != "agent" {
+		if r.URL.Path != "/tabs/tab-1/screenshot" || r.URL.Query().Get("userId") != "agent" || r.URL.Query().Get("fullPage") != "true" {
 			t.Fatalf("request = %s?%s", r.URL.Path, r.URL.RawQuery)
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -128,7 +132,7 @@ func TestCamofoxScreenshotDecodesOpenAPIJSON(t *testing.T) {
 	defer server.Close()
 
 	client := newTestCamofoxClient(t, server.URL)
-	result, output, err := client.screenshot(context.Background(), CamofoxTabInput{TabID: "tab-1"})
+	result, output, err := client.screenshot(context.Background(), CamofoxScreenshotInput{CamofoxTabInput: CamofoxTabInput{TabID: "tab-1"}, FullPage: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +141,7 @@ func TestCamofoxScreenshotDecodesOpenAPIJSON(t *testing.T) {
 	}
 }
 
-func TestCamofoxClickSupportsCoordinates(t *testing.T) {
+func TestCamofoxClickUsesJoIncRefContract(t *testing.T) {
 	t.Parallel()
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -145,9 +149,14 @@ func TestCamofoxClickSupportsCoordinates(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			t.Fatal(err)
 		}
-		coordinates, ok := body["coordinates"].(map[string]any)
-		if !ok || coordinates["x"] != float64(10) || coordinates["y"] != float64(20) || body["doubleClick"] != true {
+		if body["ref"] != "e1" {
 			t.Fatalf("body = %#v", body)
+		}
+		if _, exists := body["coordinates"]; exists {
+			t.Fatalf("jo-inc canonical click does not accept coordinates: %#v", body)
+		}
+		if _, exists := body["doubleClick"]; exists {
+			t.Fatalf("jo-inc canonical click handler ignores doubleClick; CodeForge routes double-click through /act: %#v", body)
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 	}))
@@ -155,8 +164,7 @@ func TestCamofoxClickSupportsCoordinates(t *testing.T) {
 
 	client := newTestCamofoxClient(t, server.URL)
 	_, err := client.click(context.Background(), CamofoxClickInput{
-		CamofoxTabInput: CamofoxTabInput{TabID: "tab-1"}, DoubleClick: true,
-		Coordinates: &CamofoxCoordinates{X: 10, Y: 20},
+		CamofoxTabInput: CamofoxTabInput{TabID: "tab-1"}, Ref: "e1",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -180,8 +188,162 @@ func TestCamofoxHTTPErrorIncludesStatusAndBody(t *testing.T) {
 
 func TestNewCamofoxClientRejectsUnsupportedURL(t *testing.T) {
 	t.Parallel()
-	if _, err := NewCamofoxClient("file:///tmp/camofox", "", "", "", time.Second); err == nil {
+	if _, err := NewCamofoxClient(CamofoxClientConfig{URL: "file:///tmp/camofox", Timeout: time.Second}); err == nil {
 		t.Fatal("expected unsupported URL error")
+	}
+}
+
+func TestCamofoxJoIncAuthKeysAreSeparated(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			if got := r.Header.Get("Authorization"); got != "Bearer access-secret" {
+				t.Fatalf("status Authorization = %q", got)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case "/sessions/agent/cookies":
+			if got := r.Header.Get("Authorization"); got != "Bearer api-secret" {
+				t.Fatalf("cookie Authorization = %q", got)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "userId": "agent", "count": 1})
+		case "/stop":
+			if got := r.Header.Get("Authorization"); got != "Bearer access-secret" {
+				t.Fatalf("stop Authorization = %q", got)
+			}
+			if got := r.Header.Get("X-Admin-Key"); got != "admin-secret" {
+				t.Fatalf("X-Admin-Key = %q", got)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "stopped": true})
+		default:
+			t.Fatalf("unexpected route %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	client, err := NewCamofoxClient(CamofoxClientConfig{URL: server.URL, AccessKey: "access-secret", APIKey: "api-secret", AdminKey: "admin-secret", UserID: "agent", Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.status(context.Background(), NoInput{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.importCookies(context.Background(), CamofoxImportCookiesInput{Cookies: []CamofoxCookie{{Name: "sid", Value: "1", Domain: "example.com"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.stop(context.Background(), NoInput{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCamofoxJoIncExtendedRoutes(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/tabs/tab-1/wait":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["waitForNetwork"] != false || body["dismissConsent"] != true {
+				t.Fatalf("wait body = %#v", body)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "ready": true})
+		case "/tabs/tab-1/viewport":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "width": 1280, "height": 720})
+		case "/tabs/tab-1/upload":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			paths, _ := body["path"].([]any)
+			if len(paths) != 1 || paths[0] != "/uploads/a.txt" {
+				t.Fatalf("upload body = %#v", body)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "attached": []string{"/uploads/a.txt"}})
+		case "/tabs/tab-1/links":
+			if r.URL.Query().Get("limit") != "7" || r.URL.Query().Get("offset") != "3" || r.URL.Query().Get("userId") != "agent" {
+				t.Fatalf("links query = %s", r.URL.RawQuery)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"links": []any{map[string]any{"url": "https://example.com/a", "text": "A"}}, "pagination": map[string]any{"total": 10, "offset": 3, "limit": 7, "hasMore": false}})
+		case "/tabs/tab-1/downloads":
+			if r.URL.Query().Get("includeData") != "true" || r.URL.Query().Get("consume") != "true" || r.URL.Query().Get("maxBytes") != "1234" {
+				t.Fatalf("downloads query = %s", r.URL.RawQuery)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"tabId": "tab-1", "downloads": []any{map[string]any{"id": "d1", "suggestedFilename": "a.txt", "bytes": 1, "dataBase64": "eA=="}}})
+		case "/tabs/tab-1/images":
+			if r.URL.Query().Get("includeData") != "true" || r.URL.Query().Get("limit") != "4" || r.URL.Query().Get("maxBytes") != "2048" {
+				t.Fatalf("images query = %s", r.URL.RawQuery)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"tabId": "tab-1", "images": []any{map[string]any{"src": "https://example.com/a.png", "mimeType": "image/png", "bytes": 10, "dataUrl": "data:image/png;base64,eA=="}}})
+		case "/act":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["targetId"] != "tab-1" || body["kind"] != "hover" || body["selector"] != "#x" {
+				t.Fatalf("act body = %#v", body)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case "/pressure/cleanup":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["dryRun"] != true || body["maxTabsToClose"] != float64(0) {
+				t.Fatalf("pressure body = %#v", body)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "dryRun": true})
+		case "/metrics":
+			w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+			_, _ = w.Write([]byte("camofox_requests_total 1\n"))
+		case "/sessions/agent/storage_state", "/vnc/status", "/youtube/transcript", "/openapi.json":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		default:
+			t.Fatalf("unexpected route %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer server.Close()
+	client := newTestCamofoxClient(t, server.URL)
+	waitForNetwork := false
+	if _, err := client.waitReady(context.Background(), CamofoxWaitInput{CamofoxTabInput: CamofoxTabInput{TabID: "tab-1"}, WaitForNetwork: &waitForNetwork, DismissConsent: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.viewport(context.Background(), CamofoxViewportInput{CamofoxTabInput: CamofoxTabInput{TabID: "tab-1"}, Width: 1280, Height: 720}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.upload(context.Background(), CamofoxUploadInput{CamofoxTabInput: CamofoxTabInput{TabID: "tab-1"}, Paths: []string{"/uploads/a.txt"}}); err != nil {
+		t.Fatal(err)
+	}
+	links, err := client.links(context.Background(), CamofoxLinksInput{CamofoxTabInput: CamofoxTabInput{TabID: "tab-1"}, Limit: 7, Offset: 3})
+	if err != nil || len(links.Links) != 1 || links.Links[0].URL == "" || links.Pagination.Total != 10 {
+		t.Fatalf("links=%#v err=%v", links, err)
+	}
+	downloads, err := client.downloads(context.Background(), CamofoxDownloadsInput{CamofoxTabInput: CamofoxTabInput{TabID: "tab-1"}, IncludeData: true, Consume: true, MaxBytes: 1234})
+	if err != nil || len(downloads.Downloads) != 1 || downloads.Downloads[0].SuggestedFilename != "a.txt" {
+		t.Fatalf("downloads=%#v err=%v", downloads, err)
+	}
+	images, err := client.images(context.Background(), CamofoxImagesInput{CamofoxTabInput: CamofoxTabInput{TabID: "tab-1"}, IncludeData: true, MaxBytes: 2048, Limit: 4})
+	if err != nil || len(images.Images) != 1 || images.Images[0].MIMEType != "image/png" {
+		t.Fatalf("images=%#v err=%v", images, err)
+	}
+	if _, err := client.legacyAct(context.Background(), "tab-1", "hover", CamofoxObject{"selector": "#x"}); err != nil {
+		t.Fatal(err)
+	}
+	zero := 0
+	if _, err := client.pressurePreview(context.Background(), CamofoxPressureInput{MaxTabsToClose: &zero}); err != nil {
+		t.Fatal(err)
+	}
+	if metrics, err := client.metrics(context.Background(), NoInput{}); err != nil || !strings.Contains(metrics.Text, "camofox_requests_total") {
+		t.Fatalf("metrics=%#v err=%v", metrics, err)
+	}
+	if _, err := client.exportStorageState(context.Background(), NoInput{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.resetStorageState(context.Background(), NoInput{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.vncStatus(context.Background(), NoInput{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.youtubeTranscript(context.Background(), CamofoxYouTubeTranscriptInput{URL: "https://youtu.be/test"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.openAPI(context.Background(), NoInput{}); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -190,13 +352,15 @@ func TestBrowserVirtualCapabilitiesExposeFocusedSchemas(t *testing.T) {
 	registry := &Registry{Camofox: client, virtuals: make(map[string]virtualCapability)}
 	registry.registerCamofoxVirtual()
 
-	if len(registry.virtuals) != 12 {
-		t.Fatalf("browser virtual capability count = %d, want 12", len(registry.virtuals))
+	if len(registry.virtuals) != 30 {
+		t.Fatalf("browser virtual capability count = %d, want 30", len(registry.virtuals))
 	}
 	for _, name := range []string{
-		"browser_status", "browser_control", "browser_tabs", "browser_navigate", "browser_snapshot",
-		"browser_act", "browser_inspect", "browser_evaluate", "browser_extract",
-		"browser_import_cookies", "browser_close", "browser_trace",
+		"browser_status", "browser_openapi", "browser_start", "browser_stop", "browser_tabs", "browser_tab_create", "browser_navigate",
+		"browser_snapshot", "browser_screenshot", "browser_act", "browser_upload", "browser_links", "browser_images", "browser_downloads",
+		"browser_downloads_consume", "browser_stats", "browser_evaluate", "browser_extract", "browser_import_cookies", "browser_close",
+		"browser_traces", "browser_trace_download", "browser_trace_delete", "browser_metrics", "browser_pressure_preview", "browser_pressure_cleanup",
+		"browser_storage_export", "browser_storage_reset", "browser_vnc_status", "browser_youtube_transcript",
 	} {
 		capability, ok := registry.virtuals[name]
 		if !ok {
@@ -207,16 +371,23 @@ func TestBrowserVirtualCapabilitiesExposeFocusedSchemas(t *testing.T) {
 		}
 	}
 
-	assertSchemaProperties(t, registry.virtuals["browser_control"].schema, []string{"action"}, []string{"action"})
-	assertSchemaValue(t, registry.virtuals["browser_control"].schema, []string{"properties", "action", "enum"}, []any{"start", "stop"})
-	assertSchemaProperties(t, registry.virtuals["browser_tabs"].schema, []string{"action", "sessionKey", "listItemId", "url", "trace"}, []string{"action"})
+	if !registry.virtuals["browser_tabs"].summary.ReadOnly || !registry.virtuals["browser_traces"].summary.ReadOnly || !registry.virtuals["browser_downloads"].summary.ReadOnly || registry.virtuals["browser_tab_create"].summary.ReadOnly {
+		t.Fatalf("browser read/write semantics are not split correctly")
+	}
+	if registry.virtuals["browser_start"].summary.Destructive || !registry.virtuals["browser_stop"].summary.Destructive || !registry.virtuals["browser_downloads_consume"].summary.Destructive {
+		t.Fatalf("browser destructive semantics are not split correctly")
+	}
+	assertSchemaProperties(t, registry.virtuals["browser_tab_create"].schema, []string{"sessionKey", "listItemId", "url", "trace"}, nil)
 	assertSchemaValue(t, registry.virtuals["browser_navigate"].schema, []string{"properties", "action", "enum"}, []any{"goto", "back", "forward", "refresh"})
-	assertSchemaValue(t, registry.virtuals["browser_act"].schema, []string{"properties", "action", "enum"}, []any{"wait", "click", "type", "press", "scroll"})
-	assertSchemaValue(t, registry.virtuals["browser_inspect"].schema, []string{"properties", "kind", "enum"}, []any{"links", "images", "downloads", "stats"})
+	assertSchemaValue(t, registry.virtuals["browser_act"].schema, []string{"properties", "action", "enum"}, []any{"wait_ready", "wait_for", "click", "type", "press", "scroll", "hover", "scroll_into_view", "viewport"})
+	assertSchemaValue(t, registry.virtuals["browser_act"].schema, []string{"properties", "direction", "enum"}, []any{"up", "down", "left", "right"})
+	assertSchemaValue(t, registry.virtuals["browser_act"].schema, []string{"properties", "mode", "enum"}, []any{"fill", "keyboard"})
+	assertSchemaValue(t, registry.virtuals["browser_images"].schema, []string{"properties", "limit", "maximum"}, float64(20))
 	assertSchemaProperties(t, registry.virtuals["browser_import_cookies"].schema, []string{"cookies"}, []string{"cookies"})
 	assertSchemaValue(t, registry.virtuals["browser_snapshot"].schema, []string{"properties", "format", "enum"}, []any{"text", "json"})
 	assertSchemaValue(t, registry.virtuals["browser_snapshot"].schema, []string{"properties", "includeScreenshot", "enum"}, []any{"true", "false"})
 	assertSchemaValue(t, registry.virtuals["browser_import_cookies"].schema, []string{"properties", "cookies", "maxItems"}, float64(500))
+	assertSchemaValue(t, registry.virtuals["browser_upload"].schema, []string{"properties", "paths", "minItems"}, float64(1))
 }
 
 func assertSchemaValue(t *testing.T, schema any, path []string, want any) {
@@ -344,7 +515,7 @@ func mapKeysBool(values map[string]bool) []string {
 
 func newTestCamofoxClient(t *testing.T, rawURL string) *CamofoxClient {
 	t.Helper()
-	client, err := NewCamofoxClient(rawURL, "", "agent", "task", time.Second)
+	client, err := NewCamofoxClient(CamofoxClientConfig{URL: rawURL, UserID: "agent", SessionKey: "task", Timeout: time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
