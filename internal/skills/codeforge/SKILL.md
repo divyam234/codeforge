@@ -10,7 +10,7 @@ Use CodeForge as the execution harness while the model performs the reasoning.
 ## Workflow
 
 1. Call `workspace` when repository/cwd state matters; it already reports Git repo/branch/HEAD/dirty paths and command/environment policy. Load applicable `AGENTS.md` files with `instructions`.
-2. Inspect before editing. Use `find` for unknown paths, `search` for text, and `read` for known paths. Use `doctor`, `ast_grep`, `lsp_inspect`, `plan`, `todo`, and the grouped `browser_read`, `browser_action`, and `browser_admin` tools directly; browser operations are selected with an `action` enum.
+2. Inspect before editing. Use `find` for unknown paths, `search` for text, and `read` for known paths. Use `doctor`, `ast_grep`, `lsp_inspect`, `plan`, and `todo` directly.
 3. Preserve existing user changes. Use the Git state already returned by `workspace`; run `git status` only when you need more detail, and avoid unrelated cleanup.
 4. Use `edit` for anchored changes to existing text files and `write` for new files or intentional whole-file replacement. Use `ast_edit` for structural rewrites.
 5. Use `bash` for Git, formatters, generators, migrations, tests, builds, and diagnostics. Poll or wait on retained commands with `job_status`; use `job_control` for long-lived process lifecycle mutations. Stable names, readiness checks, process-tree signals, explicit restart, and `no|on-failure|always` restart policies are supported.

@@ -160,11 +160,6 @@ func routeTestTool(name string, args map[string]any) (string, map[string]any) {
 
 func TestRegisterExposesDirectHarnessTools(t *testing.T) {
 	registry, _ := testRegistry(t)
-	client, err := NewCamofoxClient(CamofoxClientConfig{URL: "http://127.0.0.1:9377"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	registry.Camofox = client
 	session := connectRegistry(t, registry)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -179,7 +174,7 @@ func TestRegisterExposesDirectHarnessTools(t *testing.T) {
 			t.Fatalf("tool %s lacks typed schemas", tool.Name)
 		}
 	}
-	want := []string{"workspace", "instructions", "read", "write", "edit", "find", "search", "bash", "job_status", "job_control", "doctor", "ast_grep", "ast_edit", "plan", "todo", "lsp_inspect", "browser_read", "browser_action", "browser_admin"}
+	want := []string{"workspace", "instructions", "read", "write", "edit", "find", "search", "bash", "job_status", "job_control", "doctor", "ast_grep", "ast_edit", "plan", "todo", "lsp_inspect"}
 	if len(listed.Tools) != len(want) {
 		t.Fatalf("tool count = %d, want %d: %#v", len(listed.Tools), len(want), names)
 	}
@@ -188,10 +183,21 @@ func TestRegisterExposesDirectHarnessTools(t *testing.T) {
 			t.Fatalf("tool %s missing", name)
 		}
 	}
-	for _, removed := range []string{"project_list", "project_create", "project_select", "plan_list", "file_read", "command_run", "process_start", "lsp", "job", "ast_preview", "ast_rewrite", "plan_draft", "plan_status", "plan_control", "todo_view", "todo_update", "browser_status", "browser_start", "browser_snapshot"} {
-		if names[removed] {
-			t.Fatalf("removed tool %s is still registered", removed)
-		}
+}
+
+func TestWriteAbsolutePathWithFullAccess(t *testing.T) {
+	registry, _ := testRegistry(t)
+	registry.AllowFullAccess = true
+	session := connectRegistry(t, registry)
+	outside := t.TempDir()
+	path := filepath.Join(outside, "outside.txt")
+	call(t, session, "write", map[string]any{"path": path, "content": "outside"})
+	content, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(content) != "outside" {
+		t.Fatalf("content = %q, want %q", content, "outside")
 	}
 }
 
@@ -211,25 +217,22 @@ func TestToolAnnotationsMatchHarnessCapabilities(t *testing.T) {
 		openWorld   bool
 	}
 	expected := map[string]expectedAnnotations{
-		"workspace":      {readOnly: true, idempotent: true, openWorld: true},
-		"instructions":   {readOnly: true, idempotent: true, openWorld: true},
-		"read":           {readOnly: true, idempotent: true, openWorld: true},
-		"find":           {readOnly: true, idempotent: true, openWorld: true},
-		"search":         {readOnly: true, idempotent: true, openWorld: true},
-		"job_status":     {readOnly: true, idempotent: true, openWorld: true},
-		"write":          {openWorld: true},
-		"edit":           {openWorld: true},
-		"bash":           {openWorld: true},
-		"job_control":    {openWorld: true},
-		"doctor":         {readOnly: true, idempotent: true, openWorld: true},
-		"ast_grep":       {readOnly: true, idempotent: true, openWorld: true},
-		"ast_edit":       {openWorld: true},
-		"plan":           {openWorld: true},
-		"todo":           {openWorld: true},
-		"lsp_inspect":    {readOnly: true, idempotent: true, openWorld: true},
-		"browser_read":   {readOnly: true, openWorld: true},
-		"browser_action": {openWorld: true},
-		"browser_admin":  {destructive: true, openWorld: true},
+		"workspace":    {readOnly: true, idempotent: true, openWorld: true},
+		"instructions": {readOnly: true, idempotent: true, openWorld: true},
+		"read":         {readOnly: true, idempotent: true, openWorld: true},
+		"find":         {readOnly: true, idempotent: true, openWorld: true},
+		"search":       {readOnly: true, idempotent: true, openWorld: true},
+		"job_status":   {readOnly: true, idempotent: true, openWorld: true},
+		"write":        {openWorld: true},
+		"edit":         {openWorld: true},
+		"bash":         {openWorld: true},
+		"job_control":  {openWorld: true},
+		"doctor":       {readOnly: true, idempotent: true, openWorld: true},
+		"ast_grep":     {readOnly: true, idempotent: true, openWorld: true},
+		"ast_edit":     {openWorld: true},
+		"plan":         {openWorld: true},
+		"todo":         {openWorld: true},
+		"lsp_inspect":  {readOnly: true, idempotent: true, openWorld: true},
 	}
 	for _, tool := range listed.Tools {
 		want, ok := expected[tool.Name]

@@ -38,10 +38,10 @@ type Registry struct {
 	MaxSearchResults int
 	MaxTreeEntries   int
 	AllowDelete      bool
+	AllowFullAccess  bool
 	Store            *storage.Store
 	Processes        *proc.Manager
 	ForegroundYield  time.Duration
-	Camofox          *CamofoxClient
 	MCPServer        *mcp.Server
 
 	mu            sync.Mutex
@@ -464,7 +464,7 @@ func (r *Registry) Register(server *mcp.Server) {
 	jobControlSpec.InvokingStatus, jobControlSpec.InvokedStatus = "Managing retained process", "Retained process updated"
 	mcp.AddTool(server, jobControlSpec, r.jobControl)
 
-	doctorSpec := readTool("doctor", "Inspect harness health", "Use this to diagnose CodeForge, development-tool availability, runtime health, state storage, browser connectivity, and the MCP tool/skill contract in one structured call.")
+	doctorSpec := readTool("doctor", "Inspect harness health", "Use this to diagnose CodeForge, development-tool availability, runtime health, state storage, and the MCP tool/skill contract in one structured call.")
 	mcp.AddTool(server, doctorSpec, r.doctor)
 	astGrepSpec := readTool("ast_grep", "Search code syntax", "Use this when the request depends on code structure rather than plain text, such as locating calls regardless of formatting. It requires ast-grep; use search for ordinary text and find for filenames.")
 	astGrepSpec.InputSchemaTransform = astGrepInputSchema
@@ -481,8 +481,6 @@ func (r *Registry) Register(server *mcp.Server) {
 	lspSpec := readTool("lsp_inspect", "Inspect language tooling", "Use this for detected language tooling, advertised capabilities, and compiler-backed diagnostics. This capability is intentionally read-only; unsupported semantic mutations such as rename are not exposed.")
 	lspSpec.InputSchemaTransform = lspInspectInputSchema
 	mcp.AddTool(server, lspSpec, r.lspInspect)
-
-	r.registerCamofox(server)
 }
 
 func (r *Registry) workspaceInfo(ctx context.Context, input CWDInput) (WorkspaceOutput, error) {
@@ -559,22 +557,6 @@ func (r *Registry) doctor(ctx context.Context, input CWDInput) (DoctorOutput, er
 		if err != nil {
 			check.Status = "error"
 			check.Detail = err.Error()
-		}
-		out.Checks = append(out.Checks, check)
-	}
-	if r.Camofox != nil {
-		checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		health, err := r.Camofox.health(checkCtx, NoInput{})
-		cancel()
-		check := DoctorCheck{Name: "camofox", Status: "ok"}
-		if err != nil {
-			check.Status = "unavailable"
-			check.Detail = err.Error()
-		} else {
-			check.Detail = fmt.Sprintf("engine=%s browser_connected=%t active_tabs=%d", health.Engine, health.BrowserConnected, health.ActiveTabs)
-			if !health.OK {
-				check.Status = "warning"
-			}
 		}
 		out.Checks = append(out.Checks, check)
 	}
@@ -1536,7 +1518,7 @@ func (r *Registry) workspace(cwd string) (*workspace.Workspace, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolve cwd: %w", err)
 	}
-	if !isWithin(root, resolved) {
+	if !isWithin(root, resolved) && !r.AllowFullAccess {
 		return nil, errors.New("cwd escapes workspace root")
 	}
 	info, err := os.Stat(resolved)
@@ -1548,7 +1530,7 @@ func (r *Registry) workspace(cwd string) (*workspace.Workspace, error) {
 	}
 	return &workspace.Workspace{
 		Root: resolved, MaxFileBytes: r.MaxFileBytes, MaxSearchResults: r.MaxSearchResults,
-		MaxTreeEntries: r.MaxTreeEntries, AllowDelete: r.AllowDelete,
+		MaxTreeEntries: r.MaxTreeEntries, AllowDelete: r.AllowDelete, AllowFullAccess: r.AllowFullAccess,
 	}, nil
 }
 

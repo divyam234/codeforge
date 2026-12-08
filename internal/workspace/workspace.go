@@ -17,6 +17,7 @@ type Workspace struct {
 	MaxSearchResults int
 	MaxTreeEntries   int
 	AllowDelete      bool
+	AllowFullAccess  bool
 }
 
 type TreeEntry struct {
@@ -40,14 +41,19 @@ func (w *Workspace) Resolve(rel string, mustExist bool) (string, error) {
 	if rel == "" || rel == "." {
 		rel = "."
 	}
-	if filepath.IsAbs(rel) {
-		return "", errors.New("absolute paths are not allowed")
-	}
 	clean := filepath.Clean(rel)
-	if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
-		return "", errors.New("path escapes workspace")
+	var candidate string
+	if filepath.IsAbs(clean) {
+		if !w.AllowFullAccess {
+			return "", errors.New("absolute paths are not allowed")
+		}
+		candidate = clean
+	} else {
+		if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+			return "", errors.New("path escapes workspace")
+		}
+		candidate = filepath.Join(w.Root, clean)
 	}
-	candidate := filepath.Join(w.Root, clean)
 
 	// Resolve the nearest existing ancestor. This protects both existing paths
 	// and yet-to-be-created files from symlink traversal outside the workspace.
@@ -59,7 +65,7 @@ func (w *Workspace) Resolve(rel string, mustExist bool) (string, error) {
 			if err != nil {
 				return "", fmt.Errorf("resolve symlinks: %w", err)
 			}
-			if !isWithin(w.Root, resolved) {
+			if !w.AllowFullAccess && !isWithin(w.Root, resolved) {
 				return "", errors.New("path resolves outside workspace")
 			}
 			break
@@ -292,7 +298,7 @@ func (w *Workspace) Delete(path string, recursive bool) error {
 	if err != nil {
 		return err
 	}
-	if abs == w.Root {
+	if abs == w.Root || filepath.Dir(abs) == abs {
 		return errors.New("workspace root cannot be deleted")
 	}
 	info, err := os.Lstat(abs)

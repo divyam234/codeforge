@@ -15,9 +15,6 @@ func TestLoadStdioConfiguration(t *testing.T) {
 	t.Setenv("CODEFORGE_COMMAND_POLICY", "unrestricted")
 	t.Setenv("CODEFORGE_FOREGROUND_YIELD_MS", "2500")
 	t.Setenv("CODEFORGE_API_KEY", "test-key")
-	t.Setenv("CODEFORGE_CAMOFOX_ACCESS_KEY", "access-key")
-	t.Setenv("CODEFORGE_CAMOFOX_API_KEY", "camofox-api-key")
-	t.Setenv("CODEFORGE_CAMOFOX_ADMIN_KEY", "admin-key")
 	cfg, err := Load()
 	if err != nil {
 		t.Fatal(err)
@@ -36,12 +33,6 @@ func TestLoadStdioConfiguration(t *testing.T) {
 	}
 	if cfg.APIKey != "test-key" {
 		t.Fatalf("unexpected API key: %q", cfg.APIKey)
-	}
-	if cfg.CamofoxTimeout != 60*time.Second {
-		t.Fatalf("unexpected CamoFox timeout: %v", cfg.CamofoxTimeout)
-	}
-	if cfg.CamofoxAccessKey != "access-key" || cfg.CamofoxAPIKey != "camofox-api-key" || cfg.CamofoxAdminKey != "admin-key" {
-		t.Fatalf("unexpected CamoFox auth config: access=%q api=%q admin=%q", cfg.CamofoxAccessKey, cfg.CamofoxAPIKey, cfg.CamofoxAdminKey)
 	}
 	if runtime.GOOS != "windows" && cfg.Shell == "" {
 		t.Fatal("default shell missing")
@@ -118,6 +109,25 @@ func TestLoadRejectsExcessiveForegroundYield(t *testing.T) {
 	t.Setenv("CODEFORGE_FOREGROUND_YIELD_MS", "30001")
 	if _, err := Load(); err == nil {
 		t.Fatal("expected foreground yield error")
+	}
+}
+
+func TestLoadAllowFullAccess(t *testing.T) {
+	t.Setenv("CODEFORGE_WORKSPACE_ROOT", t.TempDir())
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AllowFullAccess {
+		t.Fatal("full access should be disabled by default")
+	}
+	t.Setenv("CODEFORGE_ALLOW_FULL_ACCESS", "true")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.AllowFullAccess {
+		t.Fatal("full access was not enabled")
 	}
 }
 

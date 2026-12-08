@@ -21,7 +21,7 @@ import (
 
 var version = "0.6.4"
 
-const serverInstructions = "Use CodeForge for workspace-scoped software engineering. Browser capabilities are first-class tools: use browser_read for inspection, browser_action for ordinary interaction, and browser_admin only for destructive cleanup. Select each browser operation with its action enum; a typical flow is browser_read action=status, browser_action action=start, browser_action action=tab_create, browser_action action=goto, browser_read action=snapshot, then browser_action action=click or type. For substantial work or cwd changes, call workspace to inspect operational and Git state, then instructions to load applicable AGENTS.md files. Use find for unknown paths, search for text, read for exact paths, ast_grep for syntax, and ast_edit for structural rewrites. Use plan and todo for workflow state and lsp_inspect for language diagnostics. Read small files completely, reuse unchanged hashline snapshots, and batch anchored changes with edit. Use write for file creation or complete replacement and bash for ordinary finite commands. For retained processes, job_status can poll, list, or wait for readiness/exit/output patterns; job_control can start named services with readiness and restart policies, write stdin, signal the process tree, restart, cancel, or forget them. Validate changes before finishing substantial work."
+const serverInstructions = "Use CodeForge for workspace-scoped software engineering. For substantial work or cwd changes, call workspace to inspect operational and Git state, then instructions to load applicable AGENTS.md files. Use find for unknown paths, search for text, read for exact paths, ast_grep for syntax, and ast_edit for structural rewrites. Use plan and todo for workflow state and lsp_inspect for language diagnostics. Read small files completely, reuse unchanged hashline snapshots, and batch anchored changes with edit. Use write for file creation or complete replacement and bash for ordinary finite commands. For retained processes, job_status can poll, list, or wait for readiness/exit/output patterns; job_control can start named services with readiness and restart policies, write stdin, signal the process tree, restart, cancel, or forget them. Validate changes before finishing substantial work."
 
 func main() {
 	if versionRequested(os.Args[1:]) {
@@ -41,14 +41,6 @@ func run() int {
 	cfg, err := config.Load()
 	if err != nil {
 		logger.Error("configuration error", "error", err)
-		return 2
-	}
-	camofox, err := tools.NewCamofoxClient(tools.CamofoxClientConfig{
-		URL: cfg.CamofoxURL, AccessKey: cfg.CamofoxAccessKey, APIKey: cfg.CamofoxAPIKey, AdminKey: cfg.CamofoxAdminKey,
-		UserID: cfg.CamofoxUserID, SessionKey: cfg.CamofoxSessionKey, Timeout: cfg.CamofoxTimeout,
-	})
-	if err != nil {
-		logger.Error("CamoFox configuration error", "error", err)
 		return 2
 	}
 
@@ -94,8 +86,7 @@ func run() int {
 	}
 	(&tools.Registry{
 		Root: cfg.WorkspaceRoot, RipgrepPath: ripgrepPath, MaxFileBytes: cfg.MaxFileBytes, MaxSearchResults: cfg.MaxSearchResults,
-		MaxTreeEntries: cfg.MaxTreeEntries, AllowDelete: cfg.AllowDelete, Store: store, Processes: processes, ForegroundYield: cfg.ForegroundYield,
-		Camofox: camofox,
+		MaxTreeEntries: cfg.MaxTreeEntries, AllowDelete: cfg.AllowDelete, AllowFullAccess: cfg.AllowFullAccess, Store: store, Processes: processes, ForegroundYield: cfg.ForegroundYield,
 	}).Register(server)
 	server.SetReadinessCheck(func(ctx context.Context) error {
 		if err := store.Ping(ctx); err != nil {

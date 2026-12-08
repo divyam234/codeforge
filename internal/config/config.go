@@ -22,6 +22,7 @@ type Config struct {
 	AnnotationProfile     string
 	Shell                 string
 	AllowDelete           bool
+	AllowFullAccess       bool
 	MaxFileBytes          int64
 	MaxSearchResults      int
 	MaxTreeEntries        int
@@ -33,13 +34,6 @@ type Config struct {
 	APIKey                string
 	PublicURL             string
 	SkillsDir             string
-	CamofoxURL            string
-	CamofoxAccessKey      string
-	CamofoxAPIKey         string
-	CamofoxAdminKey       string
-	CamofoxUserID         string
-	CamofoxSessionKey     string
-	CamofoxTimeout        time.Duration
 }
 
 func Load() (Config, error) {
@@ -88,6 +82,10 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	allowFullAccess, err := envBoolStrict("CODEFORGE_ALLOW_FULL_ACCESS", false)
+	if err != nil {
+		return Config{}, err
+	}
 	maxFileBytes, err := envIntStrict("CODEFORGE_MAX_FILE_BYTES", 4<<20)
 	if err != nil {
 		return Config{}, err
@@ -112,11 +110,6 @@ func Load() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	camofoxTimeoutSeconds, err := envIntStrict("CODEFORGE_CAMOFOX_TIMEOUT_SECONDS", 60)
-	if err != nil {
-		return Config{}, err
-	}
-
 	stateDir := strings.TrimSpace(os.Getenv("CODEFORGE_STATE_DIR"))
 	if stateDir == "" {
 		stateDir, err = defaultStateDir()
@@ -151,6 +144,7 @@ func Load() (Config, error) {
 		AnnotationProfile:     annotationProfile,
 		Shell:                 env("CODEFORGE_SHELL", defaultShell()),
 		AllowDelete:           allowDelete,
+		AllowFullAccess:       allowFullAccess,
 		MaxFileBytes:          int64(maxFileBytes),
 		MaxSearchResults:      maxSearchResults,
 		MaxTreeEntries:        maxTreeEntries,
@@ -162,13 +156,6 @@ func Load() (Config, error) {
 		APIKey:                apiKey,
 		PublicURL:             publicURL,
 		SkillsDir:             skillsDir,
-		CamofoxURL:            env("CODEFORGE_CAMOFOX_URL", "http://localhost:9377"),
-		CamofoxAccessKey:      strings.TrimSpace(os.Getenv("CODEFORGE_CAMOFOX_ACCESS_KEY")),
-		CamofoxAPIKey:         strings.TrimSpace(os.Getenv("CODEFORGE_CAMOFOX_API_KEY")),
-		CamofoxAdminKey:       strings.TrimSpace(os.Getenv("CODEFORGE_CAMOFOX_ADMIN_KEY")),
-		CamofoxUserID:         env("CODEFORGE_CAMOFOX_USER_ID", "codeforge"),
-		CamofoxSessionKey:     env("CODEFORGE_CAMOFOX_SESSION_KEY", "default"),
-		CamofoxTimeout:        time.Duration(camofoxTimeoutSeconds) * time.Second,
 	}, nil
 }
 

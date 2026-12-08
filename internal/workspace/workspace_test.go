@@ -47,6 +47,23 @@ func TestResolveRejectsSymlinkEscape(t *testing.T) {
 	}
 }
 
+func TestResolveAllowsAbsolutePathsWithFullAccess(t *testing.T) {
+	w := testWorkspace(t)
+	w.AllowFullAccess = true
+	outside := t.TempDir()
+	path := filepath.Join(outside, "outside.txt")
+	if err := os.WriteFile(path, []byte("outside"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := w.Resolve(path, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != path {
+		t.Fatalf("resolved path = %q, want %q", got, path)
+	}
+}
+
 func TestReadFileHashlineAndPlain(t *testing.T) {
 	w := testWorkspace(t)
 	writeTestFile(t, w, "a.txt", "one\ntwo\nthree")

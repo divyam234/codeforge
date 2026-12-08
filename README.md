@@ -1,6 +1,6 @@
 # CodeForge
 
-CodeForge is a compact, model-neutral coding harness written in Go. ChatGPT or another MCP client performs the reasoning; CodeForge advertises 20 first-class MCP tools covering workspace/file/search/command operations, development workflows, and grouped browser operations.
+CodeForge is a compact, model-neutral coding harness written in Go. ChatGPT or another MCP client performs the reasoning; CodeForge advertises 16 first-class MCP tools covering workspace/file/search/command operations and development workflows.
 
 It uses the official `github.com/modelcontextprotocol/go-sdk` (currently `v1.8.0-pre.2`) and runs as a streamable HTTP MCP server on port 8080. Logs go to stderr.
 
@@ -13,8 +13,6 @@ read / find / search
        ↓
 doctor / ast_grep / ast_edit / plan / todo / lsp_inspect
         ↓
-browser_read / browser_action / browser_admin with action enums
-        ↓
 edit / write / bash
        ↓
 job_status poll/list/wait ↔ job_control lifecycle actions
@@ -26,7 +24,7 @@ CodeForge is cwd-scoped. Pass `cwd` explicitly when working in a subdirectory. T
 
 ## Tool Surface
 
-CodeForge advertises 20 first-class MCP tools. The core surface is 11 tools:
+CodeForge advertises 16 first-class MCP tools. The core surface is 10 tools:
 
 | Tool | Purpose |
 |---|---|
@@ -41,11 +39,11 @@ CodeForge advertises 20 first-class MCP tools. The core surface is 11 tools:
 | `job_status` | Poll/list retained jobs or wait for readiness, exit, or an output regex without mutating process state. |
 | `job_control` | Start and control retained jobs, including stable names, readiness checks, restart policy, stdin, process-tree signals, explicit restart, cancel, and forget. |
 
-Development tools are first-class MCP tools: `doctor`, `ast_grep`, `ast_edit`, `plan`, `todo`, and `lsp_inspect`. Browser operations are grouped into `browser_read`, `browser_action`, and `browser_admin` with `action` enums. The full surface is 20 tools.
+Development tools are first-class MCP tools: `doctor`, `ast_grep`, `ast_edit`, `plan`, `todo`, and `lsp_inspect`. The full surface is 16 tools.
 
-All tools use the same inferred/transformed JSON schemas and persisted plan/build gate. Browser mutations through `browser_action` and `browser_admin` respect the gate.
+All tools use the same inferred/transformed JSON schemas and persisted plan/build gate.
 
-`plan op=start` enters read-only plan mode. In plan mode, inspection tools remain available while `write`, `edit`, `ast_edit apply=true`, `todo` mutations, `bash`, `browser_action`, `browser_admin`, and mutating `job_control` actions are blocked until the plan is approved and build mode is entered.
+`plan op=start` enters read-only plan mode. In plan mode, inspection tools remain available while `write`, `edit`, `ast_edit apply=true`, `todo` mutations, `bash`, and mutating `job_control` actions are blocked until the plan is approved and build mode is entered.
 
 `todo op=set` accepts `todos=[{content,status,priority,phase}]`; statuses are schema-constrained to `pending`, `in_progress`, `completed`, `cancelled`, or `abandoned`. Model-correctable state errors remain structured in the tool payload, while schema-invalid actions or enum values are rejected before handler execution.
 
@@ -98,11 +96,11 @@ CodeForge supports two annotation profiles through `CODEFORGE_ANNOTATION_PROFILE
 | `sandbox-open` (default) | Forces `openWorldHint=true` for every tool, matching the intended isolated sandbox deployment. |
 | `accurate` | Preserves each tool's semantic open-world value: local read-only/mutation tools are closed-world, while network-capable tools such as URL `read` remain open-world. |
 
-Read-only tools advertise `readOnlyHint=true` and `idempotentHint=true`; mutation tools advertise both as false. Process inspection and mutation remain split between `job_status` and `job_control`, while browser inspection, ordinary operations, and destructive administration are split between `browser_read`, `browser_action`, and `browser_admin`.
+Read-only tools advertise `readOnlyHint=true` and `idempotentHint=true`; mutation tools advertise both as false. Process inspection and mutation remain split between `job_status` and `job_control`.
 
 ## Cwd-Scoped Operation
 
-`CODEFORGE_WORKSPACE_ROOT` is the allowed workspace root. Relative `cwd` values resolve below that root. Absolute `cwd` values must also stay inside the root after symlink resolution. The `read` tool can inspect absolute paths outside the workspace; mutations through `write`, `edit`, `ast_edit`, `todo`, `plan`, `browser_action`, `browser_admin`, and other mutating tools remain workspace-confined.
+`CODEFORGE_WORKSPACE_ROOT` is the allowed workspace root. Relative `cwd` values resolve below that root. Absolute `cwd` values must also stay inside the root after symlink resolution. The `read` tool can inspect absolute paths outside the workspace; mutations through `write`, `edit`, `ast_edit`, `todo`, `plan`, and other mutating tools remain workspace-confined. Set `CODEFORGE_ALLOW_FULL_ACCESS=true` to allow absolute paths for reads and mutations anywhere on the filesystem, including dotfiles and directories outside the workspace. Full access is opt-in and disables workspace confinement.
 
 `workspace` returns the workspace root, resolved cwd, command/environment policies, workflow state, and Git metadata when `cwd` is inside a repository: repository root, branch, HEAD, dirty state, and changed paths. Use `doctor` when you need deeper harness/runtime diagnostics, and `instructions` to load applicable `AGENTS.md` files from workspace/repo/ancestor directories in broad-to-specific order.
 
@@ -226,24 +224,6 @@ Poll retained work with `job_status`, or use `action=wait` when waiting for a st
 
 Semantic mutations such as rename are intentionally not exposed until CodeForge has a persistent language-server client with a precise mutation contract.
 
-## Browser Capabilities
-
-CodeForge targets the `jo-inc/camofox-browser` HTTP API and exposes browser operations as three first-class MCP tools: `browser_read` for inspection, `browser_action` for ordinary operations, and `browser_admin` for destructive cleanup. Select each operation with its `action` enum. The adapter uses canonical per-tab routes where available; deprecated upstream `/tabs/open`, `/navigate`, and `/snapshot` aliases are covered by their canonical equivalents, while `/act` is used only for behavior with no canonical route such as hover, scroll-into-view, richer waits, and double-click.
-
-Start the browser server separately, for example:
-
-```bash
-podman run --rm -p 127.0.0.1:9377:9377 \
-  -e CAMOFOX_ACCESS_KEY=access-key \
-  -e CAMOFOX_API_KEY=api-key \
-  -e CAMOFOX_ADMIN_KEY=admin-key \
-  ghcr.io/jo-inc/camofox-browser:latest
-```
-
-The adapter covers lifecycle/status and runtime OpenAPI discovery; tab creation/listing/navigation/snapshots/screenshots/interactions/uploads; paginated links, image data, captured downloads and destructive download consumption, tab stats; JavaScript evaluation and structured extraction; cookie import; tab/group/session closure; trace list/download/delete; Prometheus metrics; pressure cleanup preview/apply; persistence storage reset; optional VNC storage export/status; and the YouTube transcript plugin. Screenshots are returned as MCP image content, and trace ZIPs are base64 in structured output.
-
-`CODEFORGE_CAMOFOX_ACCESS_KEY` matches jo-inc `CAMOFOX_ACCESS_KEY` and gates ordinary routes. `CODEFORGE_CAMOFOX_API_KEY` matches `CAMOFOX_API_KEY` for sensitive session APIs such as cookie import. `CODEFORGE_CAMOFOX_ADMIN_KEY` matches `CAMOFOX_ADMIN_KEY` and is sent as `x-admin-key` for browser shutdown. The configured `userId` and default `sessionKey` are injected by CodeForge. `/metrics` requires `PROMETHEUS_ENABLED=1`; VNC routes are optional and disabled in the stock image configuration.
-
 ## Runtime State
 
 CodeForge initializes a SQLite database at:
@@ -267,10 +247,6 @@ export CODEFORGE_ANNOTATION_PROFILE=sandbox-open
 # Optional additional skills, one skill directory per immediate child.
 export CODEFORGE_SKILLS_DIR="$HOME/.config/codeforge/skills"
 export CODEFORGE_FOREGROUND_YIELD_MS=10000
-export CODEFORGE_CAMOFOX_URL=http://localhost:9377
-export CODEFORGE_CAMOFOX_ACCESS_KEY=access-key
-export CODEFORGE_CAMOFOX_API_KEY=api-key
-export CODEFORGE_CAMOFOX_ADMIN_KEY=admin-key
 ```
 
 Important settings:
@@ -285,6 +261,7 @@ CODEFORGE_ENV_ALLOWLIST
 CODEFORGE_ANNOTATION_PROFILE
 CODEFORGE_SHELL
 CODEFORGE_ALLOW_DELETE
+CODEFORGE_ALLOW_FULL_ACCESS
 CODEFORGE_MAX_FILE_BYTES
 CODEFORGE_MAX_SEARCH_RESULTS
 CODEFORGE_MAX_TREE_ENTRIES
@@ -296,13 +273,6 @@ CODEFORGE_HTTP_ADDRESS
 CODEFORGE_API_KEY
 CODEFORGE_PUBLIC_URL
 CODEFORGE_SKILLS_DIR
-CODEFORGE_CAMOFOX_URL
-CODEFORGE_CAMOFOX_ACCESS_KEY
-CODEFORGE_CAMOFOX_API_KEY
-CODEFORGE_CAMOFOX_ADMIN_KEY
-CODEFORGE_CAMOFOX_USER_ID
-CODEFORGE_CAMOFOX_SESSION_KEY
-CODEFORGE_CAMOFOX_TIMEOUT_SECONDS
 ```
 
 Command policies:
