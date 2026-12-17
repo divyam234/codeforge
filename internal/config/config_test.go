@@ -114,6 +114,7 @@ func TestLoadRejectsExcessiveForegroundYield(t *testing.T) {
 
 func TestLoadAllowFullAccess(t *testing.T) {
 	t.Setenv("CODEFORGE_WORKSPACE_ROOT", t.TempDir())
+	t.Setenv("CODEFORGE_ALLOW_FULL_ACCESS", "")
 	cfg, err := Load()
 	if err != nil {
 		t.Fatal(err)

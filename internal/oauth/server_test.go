@@ -4,55 +4,35 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"html"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
+	"regexp"
 	"strings"
-	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/go-oauth2/oauth2/v4/models"
+	"github.com/go-oauth2/oauth2/v4/store"
 )
 
 const (
 	testPublicURL = "https://codeforge.test"
-	testRedirect  = "https://chatgpt.com/connector/oauth/test-callback"
-	testClientID  = "https://chatgpt.com/oauth/test/client.json"
+	testRedirect  = "https://oauth-redirect.googleusercontent.com/r/test-app"
+	testClientID  = "gemini-test"
+	testSecret    = "gemini-test-secret"
 )
-
-type roundTripFunc func(*http.Request) (*http.Response, error)
-
-func (fn roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
-	return fn(req)
-}
-
-func metadataClient(t *testing.T, document string, requests *atomic.Int32) *http.Client {
-	t.Helper()
-	return &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		if req.URL.String() != testClientID {
-			t.Fatalf("unexpected metadata URL: %s", req.URL)
-		}
-		if requests != nil {
-			requests.Add(1)
-		}
-		return &http.Response{
-			StatusCode: http.StatusOK,
-			Header:     http.Header{"Content-Type": {"application/json"}},
-			Body:       io.NopCloser(strings.NewReader(document)),
-			Request:    req,
-		}, nil
-	})}
-}
-
-func validMetadata() string {
-	return `{"client_id":"` + testClientID + `","client_name":"ChatGPT","redirect_uris":["` + testRedirect + `"],"grant_types":["authorization_code","refresh_token"],"response_types":["code"],"token_endpoint_auth_methods_supported":["none","private_key_jwt"]}`
-}
 
 func testOAuthServer(t *testing.T) *Server {
 	t.Helper()
 	server, err := New(Config{
 		PublicURL: testPublicURL, Password: "correct horse battery staple", StateDir: t.TempDir(),
-		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), MetadataClient: metadataClient(t, validMetadata(), nil),
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		ClientID: testClientID, ClientSecret: testSecret, RedirectURI: testRedirect,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -83,7 +63,7 @@ func TestOAuthDiscoveryAndBearerChallenge(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/.well-known/oauth-authorization-server", nil)
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"code_challenge_methods_supported":["S256"]`) || !strings.Contains(rec.Body.String(), `"token_endpoint_auth_methods_supported":["none"]`) || !strings.Contains(rec.Body.String(), `"client_id_metadata_document_supported":true`) {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"code_challenge_methods_supported":["S256"]`) || !strings.Contains(rec.Body.String(), `"token_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post"]`) || strings.Contains(rec.Body.String(), `"client_id_metadata_document_supported":true`) {
 		t.Fatalf("unexpected authorization metadata: status=%d body=%s", rec.Code, rec.Body.String())
 	}
 
@@ -99,58 +79,58 @@ func TestOAuthDiscoveryAndBearerChallenge(t *testing.T) {
 	}
 }
 
-func TestCIMDRejectsUntrustedClientsAndRedirectsAndCachesMetadata(t *testing.T) {
-	var requests atomic.Int32
-	server, err := New(Config{
-		PublicURL: testPublicURL, Password: "password", StateDir: t.TempDir(),
-		MetadataClient: metadataClient(t, validMetadata(), &requests),
-	})
-	if err != nil {
-		t.Fatal(err)
+func TestAuthorizeRejectsLegacyClientAndUnregisteredCallback(t *testing.T) {
+	server := testOAuthServer(t)
+	form := url.Values{"client_id": {"unregistered-client"}, "redirect_uri": {testRedirect}}
+	if err := server.validateAuthorizationRequest(form); err == nil || !strings.Contains(err.Error(), "client_id") {
+		t.Fatalf("expected legacy client rejection, got %v", err)
 	}
-	form := url.Values{"client_id": {testClientID}, "redirect_uri": {testRedirect}}
-	if _, err := server.resolveClient(t.Context(), "https://example.com/client.json"); err == nil {
-		t.Fatal("accepted a CIMD document outside chatgpt.com")
-	}
-	if err := server.validateAuthorizationRequest(t.Context(), form); err == nil || !strings.Contains(err.Error(), "response_type") {
-		t.Fatalf("expected validation to continue after CIMD resolution, got %v", err)
-	}
-	if err := server.validateAuthorizationRequest(t.Context(), form); err == nil || !strings.Contains(err.Error(), "response_type") {
-		t.Fatalf("expected cached validation, got %v", err)
-	}
-	if requests.Load() != 1 {
-		t.Fatalf("metadata requests = %d, want 1", requests.Load())
-	}
-	form.Set("redirect_uri", "https://chatgpt.com/connector/oauth/attacker")
-	if err := server.validateAuthorizationRequest(t.Context(), form); err == nil || !strings.Contains(err.Error(), "not registered") {
-		t.Fatalf("accepted unregistered redirect URI: %v", err)
+	form.Set("client_id", testClientID)
+	form.Set("redirect_uri", testRedirect+"-other")
+	if err := server.validateAuthorizationRequest(form); err == nil || !strings.Contains(err.Error(), "redirect_uri") {
+		t.Fatalf("expected exact callback matching, got %v", err)
 	}
 }
 
-func TestCIMDRejectsMismatchedMetadata(t *testing.T) {
+func TestLegacyOAuthStoreCannotAuthorizeGeminiRequests(t *testing.T) {
+	stateDir := t.TempDir()
+	legacy, err := store.NewFileTokenStore(filepath.Join(stateDir, "oauth.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	token := &models.Token{
+		ClientID: "legacy-client",
+		Scope:    requiredScope,
+		Access:   "legacy-access", AccessCreateAt: now, AccessExpiresIn: time.Hour,
+		Refresh: "legacy-refresh", RefreshCreateAt: now, RefreshExpiresIn: time.Hour,
+		Extension: url.Values{"resource": {testPublicURL + "/mcp"}},
+	}
+	if err := legacy.Create(t.Context(), token); err != nil {
+		t.Fatal(err)
+	}
 	server, err := New(Config{
-		PublicURL: testPublicURL, Password: "password", StateDir: t.TempDir(),
-		MetadataClient: metadataClient(t, strings.Replace(validMetadata(), testClientID, "https://chatgpt.com/oauth/other/client.json", 1), nil),
+		PublicURL: testPublicURL, Password: "password", StateDir: stateDir,
+		ClientID: testClientID, ClientSecret: testSecret, RedirectURI: testRedirect,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := server.resolveClient(t.Context(), testClientID); err == nil || !strings.Contains(err.Error(), "mismatched") {
-		t.Fatalf("accepted mismatched client metadata: %v", err)
+	handler := server.Handler(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	req := httptest.NewRequest(http.MethodGet, "/mcp", nil)
+	req.Header.Set("Authorization", "Bearer "+token.Access)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("legacy bearer token returned %d", rec.Code)
 	}
-}
-
-func TestCIMDAcceptsSingularTokenEndpointAuthMethod(t *testing.T) {
-	document := strings.Replace(validMetadata(), `"token_endpoint_auth_methods_supported":["none","private_key_jwt"]`, `"token_endpoint_auth_method":"none"`, 1)
-	server, err := New(Config{
-		PublicURL: testPublicURL, Password: "password", StateDir: t.TempDir(),
-		MetadataClient: metadataClient(t, document, nil),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := server.resolveClient(t.Context(), testClientID); err != nil {
-		t.Fatalf("rejected singular token endpoint authentication method: %v", err)
+	if status := tokenStatus(handler, url.Values{
+		"grant_type": {"refresh_token"}, "refresh_token": {token.Refresh},
+		"client_id": {testClientID}, "client_secret": {testSecret},
+	}); status < 400 || status >= 500 {
+		t.Fatalf("legacy refresh token returned %d", status)
 	}
 }
 
@@ -166,9 +146,7 @@ func TestAuthorizationCodePKCERefreshAndProtectedRequest(t *testing.T) {
 		"response_type":         {"code"},
 		"client_id":             {testClientID},
 		"redirect_uri":          {testRedirect},
-		"scope":                 {requiredScope + " " + offlineAccessScope},
 		"state":                 {"state-with-enough-entropy-1234567890"},
-		"resource":              {testPublicURL + "/mcp"},
 		"code_challenge":        {challenge},
 		"code_challenge_method": {"S256"},
 		"password":              {"correct horse battery staple"},
@@ -177,25 +155,42 @@ func TestAuthorizationCodePKCERefreshAndProtectedRequest(t *testing.T) {
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusFound {
+	if rec.Code != http.StatusOK || rec.Header().Get("Location") != "" {
 		t.Fatalf("authorize status = %d, body = %s", rec.Code, rec.Body.String())
 	}
-	location, err := url.Parse(rec.Header().Get("Location"))
+	link := regexp.MustCompile(`<a href="([^"]+)">Return to Gemini</a>`).FindStringSubmatch(rec.Body.String())
+	if len(link) != 2 {
+		t.Fatal("authorization completion page did not link back to Gemini")
+	}
+	location, err := url.Parse(html.UnescapeString(link[1]))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if location.Query().Get("state") != form.Get("state") || location.Query().Get("code") == "" {
+	if location.Scheme+"://"+location.Host+location.Path != testRedirect ||
+		location.Query().Get("state") != form.Get("state") || location.Query().Get("code") == "" {
 		t.Fatalf("unexpected authorization redirect: %s", location)
 	}
 
-	tokens := exchangeToken(t, handler, url.Values{
+	exchange := url.Values{
 		"grant_type":    {"authorization_code"},
 		"client_id":     {testClientID},
 		"redirect_uri":  {testRedirect},
 		"code":          {location.Query().Get("code")},
 		"code_verifier": {verifier},
-		"resource":      {testPublicURL + "/mcp"},
-	})
+	}
+	for _, secret := range []string{"", "wrong"} {
+		exchange.Set("client_secret", secret)
+		if status := tokenStatus(handler, exchange); status < 400 || status >= 500 {
+			t.Fatalf("invalid client credentials returned %d", status)
+		}
+	}
+	exchange.Set("client_secret", testSecret)
+	exchange.Set("resource", testPublicURL+"/other")
+	if status := tokenStatus(handler, exchange); status != http.StatusBadRequest {
+		t.Fatalf("wrong resource returned %d", status)
+	}
+	exchange.Del("resource")
+	tokens := exchangeToken(t, handler, exchange)
 	access, _ := tokens["access_token"].(string)
 	refresh, _ := tokens["refresh_token"].(string)
 	if access == "" || refresh == "" {
@@ -210,14 +205,13 @@ func TestAuthorizationCodePKCERefreshAndProtectedRequest(t *testing.T) {
 		t.Fatalf("protected status = %d, body = %s", rec.Code, rec.Body.String())
 	}
 
-	refreshed := exchangeToken(t, handler, url.Values{
+	refreshRequest := url.Values{
 		"grant_type":    {"refresh_token"},
-		"client_id":     {testClientID},
 		"refresh_token": {refresh},
-		"resource":      {testPublicURL + "/mcp"},
-	})
-	if refreshed["access_token"] == "" || refreshed["refresh_token"] == "" || refreshed["refresh_token"] == refresh {
-		t.Fatalf("refresh did not rotate tokens: %#v", refreshed)
+	}
+	refreshed := exchangeToken(t, handler, refreshRequest)
+	if refreshed["access_token"] == "" || refreshed["access_token"] == access || refreshed["refresh_token"] != refresh {
+		t.Fatalf("expected new access token and stable refresh token: %#v", refreshed)
 	}
 	refreshedAccess, _ := refreshed["access_token"].(string)
 	req = httptest.NewRequest(http.MethodGet, "/mcp", nil)
@@ -235,10 +229,8 @@ func TestAuthorizationCodePKCERefreshAndProtectedRequest(t *testing.T) {
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("old access token remained valid after rotation: status=%d", rec.Code)
 	}
-	if status := tokenStatus(handler, url.Values{
-		"grant_type": {"refresh_token"}, "client_id": {testClientID}, "refresh_token": {refresh}, "resource": {testPublicURL + "/mcp"},
-	}); status == http.StatusOK {
-		t.Fatal("old refresh token remained valid after rotation")
+	if again := exchangeToken(t, handler, refreshRequest); again["refresh_token"] != refresh {
+		t.Fatal("Gemini could not reuse its original refresh token")
 	}
 }
 
@@ -269,7 +261,7 @@ func TestAuthorizeRejectsWrongPasswordAndNonS256PKCE(t *testing.T) {
 	}
 }
 
-func TestLoginCSPAllowsChatGPTOAuthCallback(t *testing.T) {
+func TestLoginCSPKeepsPasswordFormSameOrigin(t *testing.T) {
 	handler := testOAuthServer(t).Handler(http.NotFoundHandler())
 	query := url.Values{
 		"response_type": {"code"}, "client_id": {testClientID}, "redirect_uri": {testRedirect},
@@ -284,8 +276,8 @@ func TestLoginCSPAllowsChatGPTOAuthCallback(t *testing.T) {
 		t.Fatalf("login status = %d, body = %s", rec.Code, rec.Body.String())
 	}
 	csp := rec.Header().Get("Content-Security-Policy")
-	if !strings.Contains(csp, "form-action 'self' https://chatgpt.com") {
-		t.Fatalf("CSP blocks OAuth callback: %q", csp)
+	if !strings.Contains(csp, "form-action 'self';") || !strings.Contains(rec.Body.String(), `action="/oauth/authorize"`) {
+		t.Fatalf("login must submit to CodeForge under the same-origin form policy: %q", csp)
 	}
 }
 
@@ -293,6 +285,9 @@ func exchangeToken(t *testing.T, handler http.Handler, form url.Values) map[stri
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if !form.Has("client_id") {
+		req.SetBasicAuth(testClientID, testSecret)
+	}
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {

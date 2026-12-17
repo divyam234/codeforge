@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/panyam/mcpkit/core"
 )
 
 type toolMetric struct {
@@ -66,6 +66,9 @@ type statusRecorder struct {
 }
 
 func (w *statusRecorder) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// mcpkit detects http.Flusher on the response writer to stream progress.
+func (w *statusRecorder) Flush() { _ = http.NewResponseController(w.ResponseWriter).Flush() }
 
 func (w *statusRecorder) WriteHeader(status int) {
 	w.status = status
@@ -168,7 +171,7 @@ type SelfTestResult struct {
 func (s *Server) SelfTest() SelfTestResult {
 	s.mu.RLock()
 	closed := s.registrationClosed
-	tools := make([]*sdkmcp.Tool, 0, len(s.tools))
+	tools := make([]*core.ToolDef, 0, len(s.tools))
 	for _, tool := range s.tools {
 		tools = append(tools, tool)
 	}
@@ -235,25 +238,9 @@ func (s *Server) SelfTest() SelfTestResult {
 	return result
 }
 
-type callRequestContextKey struct{}
-
-func withCallRequest(ctx context.Context, req *sdkmcp.CallToolRequest) context.Context {
-	return context.WithValue(ctx, callRequestContextKey{}, req)
-}
-
 func ReportProgress(ctx context.Context, message string, progress, total float64) error {
-	req, _ := ctx.Value(callRequestContextKey{}).(*sdkmcp.CallToolRequest)
-	if req == nil || req.Params == nil || req.Session == nil {
-		return nil
+	if tc, ok := ctx.(core.ToolContext); ok {
+		tc.Progress(progress, total, message)
 	}
-	token := req.Params.GetProgressToken()
-	if token == nil {
-		return nil
-	}
-	return req.Session.NotifyProgress(ctx, &sdkmcp.ProgressNotificationParams{
-		ProgressToken: token,
-		Message:       message,
-		Progress:      progress,
-		Total:         total,
-	})
+	return nil
 }

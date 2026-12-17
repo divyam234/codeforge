@@ -33,6 +33,9 @@ type Config struct {
 	HTTPAddress           string
 	APIKey                string
 	PublicURL             string
+	GeminiClientID        string
+	GeminiClientSecret    string
+	GeminiRedirectURI     string
 	SkillsDir             string
 }
 
@@ -155,6 +158,9 @@ func Load() (Config, error) {
 		HTTPAddress:           env("CODEFORGE_HTTP_ADDRESS", ":8080"),
 		APIKey:                apiKey,
 		PublicURL:             publicURL,
+		GeminiClientID:        strings.TrimSpace(os.Getenv("CODEFORGE_GEMINI_CLIENT_ID")),
+		GeminiClientSecret:    strings.TrimSpace(os.Getenv("CODEFORGE_GEMINI_CLIENT_SECRET")),
+		GeminiRedirectURI:     strings.TrimSpace(os.Getenv("CODEFORGE_GEMINI_REDIRECT_URI")),
 		SkillsDir:             skillsDir,
 	}, nil
 }

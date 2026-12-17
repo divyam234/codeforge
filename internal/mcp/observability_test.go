@@ -41,28 +41,6 @@ func TestAnnotationProfileAccuratePreservesSemanticOpenWorld(t *testing.T) {
 	}
 }
 
-func TestToolInvocationStatusMetadata(t *testing.T) {
-	server := NewServer("test", "1", "", slog.New(slog.NewTextHandler(io.Discard, nil)))
-	AddTool(server, ToolSpec{
-		Name: "work", Title: "Work", Description: "perform work", InvokingStatus: "Working", InvokedStatus: "Work complete",
-	}, func(context.Context, emptyInput) (emptyOutput, error) { return emptyOutput{}, nil })
-
-	session := connectTestClient(t, server)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	listed, err := session.ListTools(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(listed.Tools) != 1 {
-		t.Fatalf("tool count = %d", len(listed.Tools))
-	}
-	meta := listed.Tools[0].Meta
-	if meta["openai/toolInvocation/invoking"] != "Working" || meta["openai/toolInvocation/invoked"] != "Work complete" {
-		t.Fatalf("tool invocation metadata = %#v", meta)
-	}
-}
-
 func TestHealthReadinessMetricsAndSelfTest(t *testing.T) {
 	server := NewServer("test", "1", "", slog.New(slog.NewTextHandler(io.Discard, nil)))
 	AddTool(server, ToolSpec{Name: "hello", Title: "Hello", Description: "say hello", ReadOnly: true, Idempotent: true}, func(context.Context, helloInput) (helloOutput, error) {

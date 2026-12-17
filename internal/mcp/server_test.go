@@ -201,7 +201,7 @@ func TestHTTPHandlerAllowsPublicHostThroughLocalReverseProxy(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 	req = req.WithContext(context.WithValue(req.Context(), http.LocalAddrContextKey, &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 8080}))
 	rec := httptest.NewRecorder()
-	server.HTTPHandler().ServeHTTP(rec, req)
+	server.HTTPHandler("https://mcp.example.com").ServeHTTP(rec, req)
 	if rec.Code == http.StatusForbidden {
 		t.Fatalf("reverse-proxy request rejected: %s", rec.Body.String())
 	}

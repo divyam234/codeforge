@@ -4,3 +4,9 @@
 /coverage.out
 /workspace/
 .slim/deepwork/
+/web/node_modules/
+/codeforge
+/dist/
+/internal/dashboard/dist/
+/web/test-results/
+/web/playwright-report/

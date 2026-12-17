@@ -35,15 +35,18 @@ type Manager struct {
 }
 
 type StartRequest struct {
-	Name           string            `json:"name,omitempty" jsonschema:"Optional stable process name, unique until the retained process is forgotten."`
-	Command        string            `json:"command,omitempty" jsonschema:"Shell command string. Use only when shell features are needed."`
-	Argv           []string          `json:"argv,omitempty" jsonschema:"Executable and arguments. Prefer this for simple commands."`
-	CWD            string            `json:"cwd,omitempty" jsonschema:"Working directory relative to the command base directory."`
-	Environment    map[string]string `json:"environment,omitempty" jsonschema:"Additional environment variables for this command."`
-	TimeoutSeconds int               `json:"timeout_seconds,omitempty" jsonschema:"Hard supervisor timeout in seconds, up to 3600."`
-	Ready          *ReadyCondition   `json:"ready,omitempty" jsonschema:"Optional readiness conditions. All supplied conditions must pass before start returns."`
-	Restart        string            `json:"restart,omitempty" jsonschema:"Automatic restart policy: no, on-failure, or always. Defaults to no."`
-	BaseDir        string            `json:"-"`
+	Name            string              `json:"name,omitempty" jsonschema:"Optional stable process name, unique until the retained process is forgotten."`
+	Command         string              `json:"command,omitempty" jsonschema:"Shell command string. Use only when shell features are needed."`
+	Argv            []string            `json:"argv,omitempty" jsonschema:"Executable and arguments. Prefer this for simple commands."`
+	CWD             string              `json:"cwd,omitempty" jsonschema:"Working directory relative to the command base directory."`
+	Environment     map[string]string   `json:"environment,omitempty" jsonschema:"Additional environment variables for this command."`
+	TimeoutSeconds  int                 `json:"timeout_seconds,omitempty" jsonschema:"Hard supervisor timeout in seconds, up to 3600."`
+	Ready           *ReadyCondition     `json:"ready,omitempty" jsonschema:"Optional readiness conditions. All supplied conditions must pass before start returns."`
+	Restart         string              `json:"restart,omitempty" jsonschema:"Automatic restart policy: no, on-failure, or always. Defaults to no."`
+	BaseDir         string              `json:"-"`
+	OnFinish        func(JobCompletion) `json:"-"`
+	PTY             bool                `json:"pty,omitempty"`
+	ExpectedSeconds int                 `json:"expected_seconds,omitempty"`
 }
 
 type StartResult struct {
@@ -89,40 +92,44 @@ type PollResult struct {
 }
 
 type ProcessSummary struct {
-	SessionID  string `json:"session_id"`
-	Name       string `json:"name,omitempty"`
-	Status     string `json:"status"`
-	Ready      bool   `json:"ready"`
-	Restart    string `json:"restart"`
-	Generation int    `json:"generation"`
-	Command    string `json:"command"`
-	CWD        string `json:"cwd"`
-	StartedAt  string `json:"started_at"`
-	FinishedAt string `json:"finished_at,omitempty"`
+	ExpectedSeconds int    `json:"expected_seconds,omitempty"`
+	PTY             bool   `json:"pty,omitempty"`
+	SessionID       string `json:"session_id"`
+	Name            string `json:"name,omitempty"`
+	Status          string `json:"status"`
+	Ready           bool   `json:"ready"`
+	Restart         string `json:"restart"`
+	Generation      int    `json:"generation"`
+	Command         string `json:"command"`
+	CWD             string `json:"cwd"`
+	StartedAt       string `json:"started_at"`
+	FinishedAt      string `json:"finished_at,omitempty"`
 }
 
 type running struct {
-	id            string
-	name          string
-	command       string
-	cwd           string
-	absCWD        string
-	request       StartRequest
-	restart       string
-	generation    int
-	ready         bool
-	readyCursor   int64
-	stopRequested bool
-	cmd           *exec.Cmd
-	cancel        context.CancelFunc
-	stdin         io.WriteCloser
-	output        *limitedBuffer
-	started       time.Time
-	finished      time.Time
-	done          chan struct{}
-	mu            sync.RWMutex
-	status        string
-	exitCode      *int
+	id               string
+	name             string
+	command          string
+	cwd              string
+	absCWD           string
+	request          StartRequest
+	restart          string
+	generation       int
+	ready            bool
+	readyCursor      int64
+	stopRequested    bool
+	cmd              *exec.Cmd
+	cancel           context.CancelFunc
+	stdin            io.WriteCloser
+	terminal         *os.File
+	drain, drainStop chan struct{}
+	output           *limitedBuffer
+	started          time.Time
+	finished         time.Time
+	done             chan struct{}
+	mu               sync.RWMutex
+	status           string
+	exitCode         *int
 }
 
 type limitedBuffer struct {
@@ -171,7 +178,7 @@ func (m *Manager) Run(req StartRequest, yield time.Duration) (RunResult, error) 
 	if yield > 30*time.Second {
 		return RunResult{}, errors.New("foreground yield cannot exceed 30 seconds")
 	}
-	start, err := m.Start(req)
+	start, err := m.start(req)
 	if err != nil {
 		return RunResult{}, err
 	}
@@ -197,6 +204,7 @@ func (m *Manager) Run(req StartRequest, yield time.Duration) (RunResult, error) 
 		if err != nil {
 			return RunResult{}, err
 		}
+		m.notifyOnExit(p, req.OnFinish)
 		return RunResult{
 			Mode: "background", Status: poll.Status, Command: start.Command, CWD: start.CWD,
 			Output: poll.Output, ExitCode: poll.ExitCode, DurationMS: poll.DurationMS, Truncated: poll.Truncated,
@@ -206,6 +214,41 @@ func (m *Manager) Run(req StartRequest, yield time.Duration) (RunResult, error) 
 }
 
 func (m *Manager) Start(req StartRequest) (StartResult, error) {
+	start, err := m.start(req)
+	if err == nil && req.OnFinish != nil {
+		if p, lookupErr := m.get(start.SessionID); lookupErr == nil {
+			m.notifyOnExit(p, req.OnFinish)
+		}
+	}
+	return start, err
+}
+
+// JobCompletion contains only metadata; command lines and output can contain secrets.
+type JobCompletion struct {
+	SessionID  string `json:"session_id"`
+	Name       string `json:"name,omitempty"`
+	CWD        string `json:"cwd"`
+	Status     string `json:"status"`
+	Generation int    `json:"generation"`
+	ExitCode   *int   `json:"exit_code,omitempty"`
+	FinishedAt string `json:"finished_at"`
+	DurationMS int64  `json:"duration_ms"`
+}
+
+func (m *Manager) notifyOnExit(p *running, callback func(JobCompletion)) {
+	if callback == nil {
+		return
+	}
+	go func() {
+		<-p.done
+		p.mu.RLock()
+		result := JobCompletion{SessionID: p.id, Name: p.name, CWD: p.cwd, Status: p.status, Generation: p.generation, ExitCode: p.exitCode, FinishedAt: p.finished.Format(time.RFC3339Nano), DurationMS: p.finished.Sub(p.started).Milliseconds()}
+		p.mu.RUnlock()
+		callback(result)
+	}()
+}
+
+func (m *Manager) start(req StartRequest) (StartResult, error) {
 	hasCommand := strings.TrimSpace(req.Command) != ""
 	hasArgv := len(req.Argv) > 0
 	if hasCommand == hasArgv {
@@ -372,9 +415,14 @@ func (m *Manager) wait(ctx context.Context, p *running) {
 		p.mu.RLock()
 		cmd := p.cmd
 		stdin := p.stdin
+		terminal, drain, drainStop := p.terminal, p.drain, p.drainStop
 		p.mu.RUnlock()
 		err := cmd.Wait()
-		_ = stdin.Close()
+		if terminal != nil {
+			finishTerminal(terminal, drainStop, drain)
+		} else {
+			_ = stdin.Close()
+		}
 		code := 0
 		status := "succeeded"
 		if err != nil {
@@ -470,6 +518,8 @@ func (m *Manager) List() []ProcessSummary {
 		summary := ProcessSummary{
 			SessionID: p.id, Name: p.name, Status: p.status, Ready: p.ready, Restart: p.restart, Generation: p.generation,
 			Command: p.command, CWD: p.cwd, StartedAt: p.started.Format(time.RFC3339Nano),
+			PTY:             p.request.PTY,
+			ExpectedSeconds: p.request.ExpectedSeconds,
 		}
 		if !p.finished.IsZero() {
 			summary.FinishedAt = p.finished.Format(time.RFC3339Nano)
@@ -508,17 +558,22 @@ func (m *Manager) WriteStdin(id, input string, closeAfter bool) error {
 	}
 	p.mu.RLock()
 	status := p.status
+	stdin, terminal := p.stdin, p.terminal
 	p.mu.RUnlock()
 	if status != "running" {
 		return errors.New("process is not running")
 	}
 	if input != "" {
-		if _, err := io.WriteString(p.stdin, input); err != nil {
+		if _, err := io.WriteString(stdin, input); err != nil {
 			return err
 		}
 	}
 	if closeAfter {
-		return p.stdin.Close()
+		if terminal != nil {
+			_, err := io.WriteString(stdin, "\x04")
+			return err
+		}
+		return stdin.Close()
 	}
 	return nil
 }

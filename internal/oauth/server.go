@@ -8,17 +8,16 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
 	gooauth "github.com/go-oauth2/oauth2/v4"
 	gooautherrors "github.com/go-oauth2/oauth2/v4/errors"
+	"github.com/go-oauth2/oauth2/v4/generates"
 	"github.com/go-oauth2/oauth2/v4/manage"
 	"github.com/go-oauth2/oauth2/v4/models"
 	gooauthserver "github.com/go-oauth2/oauth2/v4/server"
@@ -30,30 +29,29 @@ import (
 const (
 	requiredScope      = "codeforge:tools"
 	offlineAccessScope = "offline_access"
-	maxMetadataBytes   = 64 << 10
+	geminiPrincipal    = "codeforge-gemini"
 )
 
 type Config struct {
-	PublicURL      string
-	Password       string
-	StateDir       string
-	Logger         *slog.Logger
-	MetadataClient *http.Client
+	PublicURL    string
+	Password     string
+	StateDir     string
+	Logger       *slog.Logger
+	ClientID     string
+	ClientSecret string
+	RedirectURI  string
 }
 
-type clientMetadata struct {
-	ClientID                 string          `json:"client_id"`
-	ClientName               string          `json:"client_name"`
-	RedirectURIs             []string        `json:"redirect_uris"`
-	GrantTypes               []string        `json:"grant_types"`
-	ResponseTypes            []string        `json:"response_types"`
-	TokenEndpointAuthMethod  json.RawMessage `json:"token_endpoint_auth_method"`
-	TokenEndpointAuthMethods []string        `json:"token_endpoint_auth_methods_supported"`
+type persistentRefreshGenerator struct {
+	gooauth.AccessGenerate
 }
 
-type cachedClient struct {
-	metadata clientMetadata
-	expires  time.Time
+func (g persistentRefreshGenerator) Token(ctx context.Context, data *gooauth.GenerateBasic, generateRefresh bool) (string, string, error) {
+	if refresh := data.TokenInfo.GetRefresh(); refresh != "" {
+		access, _, err := g.AccessGenerate.Token(ctx, data, false)
+		return access, refresh, err
+	}
+	return g.AccessGenerate.Token(ctx, data, generateRefresh)
 }
 
 type Server struct {
@@ -63,10 +61,8 @@ type Server struct {
 	resourceMetadataURL string
 	oauth               *gooauthserver.Server
 	manager             *manage.Manager
-	clients             *store.ClientStore
-	metadataClient      *http.Client
-	cacheMu             sync.Mutex
-	clientCache         map[string]cachedClient
+	clientID            string
+	redirectURI         string
 	logger              *slog.Logger
 }
 
@@ -89,17 +85,20 @@ func New(cfg Config) (*Server, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	metadataClient := cfg.MetadataClient
-	if metadataClient == nil {
-		metadataClient = &http.Client{
-			Timeout: 5 * time.Second,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return errors.New("CIMD redirects are not allowed")
-			},
-		}
+	if cfg.ClientID == "" || cfg.ClientSecret == "" {
+		return nil, errors.New("CODEFORGE_GEMINI_CLIENT_ID and CODEFORGE_GEMINI_CLIENT_SECRET are required")
+	}
+	if cfg.ClientSecret == cfg.Password {
+		return nil, errors.New("CODEFORGE_GEMINI_CLIENT_SECRET must differ from CODEFORGE_API_KEY")
+	}
+	redirect, err := url.Parse(cfg.RedirectURI)
+	if err != nil || redirect.Scheme != "https" || redirect.User != nil || redirect.Fragment != "" ||
+		redirect.RawQuery != "" || redirect.ForceQuery || !validGeminiRedirect(redirect) {
+		return nil, errors.New("CODEFORGE_GEMINI_REDIRECT_URI must be the exact Google Connected Apps HTTPS callback")
 	}
 
 	manager := manage.NewDefaultManager()
+	manager.MapAccessGenerate(persistentRefreshGenerator{generates.NewAccessGenerate()})
 	manager.SetValidateURIHandler(func(registered, requested string) error {
 		if registered != requested {
 			return gooautherrors.ErrInvalidRedirectURI
@@ -117,24 +116,24 @@ func New(cfg Config) (*Server, error) {
 		IsGenerateRefresh:  true,
 		IsResetRefreshTime: true,
 		IsRemoveAccess:     true,
-		IsRemoveRefreshing: true,
 	})
-	tokenStore, err := store.NewFileTokenStore(filepath.Join(cfg.StateDir, "oauth.db"))
+	// Use a separate store so pre-cutover codes and tokens cannot be exchanged.
+	tokenStore, err := store.NewFileTokenStore(filepath.Join(cfg.StateDir, "oauth-gemini.db"))
 	if err != nil {
 		return nil, fmt.Errorf("open OAuth token store: %w", err)
 	}
 	manager.MapTokenStorage(tokenStore)
 	clients := store.NewClientStore()
+	if err := clients.Set(cfg.ClientID, &models.Client{ID: cfg.ClientID, Secret: cfg.ClientSecret, Domain: cfg.RedirectURI}); err != nil {
+		return nil, fmt.Errorf("register Gemini OAuth client: %w", err)
+	}
 	manager.MapClientStorage(clients)
 	resourceURL := publicURL + "/mcp"
 	manager.SetExtractExtensionHandler(func(request *gooauth.TokenGenerateRequest, token gooauth.ExtendableTokenInfo) {
 		if request.Request == nil {
 			return
 		}
-		resource := request.Request.FormValue("resource")
-		if resource != "" {
-			token.SetExtension(url.Values{"resource": []string{resource}})
-		}
+		token.SetExtension(url.Values{"resource": {resourceURL}})
 	})
 
 	serverConfig := gooauthserver.NewConfig()
@@ -143,7 +142,18 @@ func New(cfg Config) (*Server, error) {
 	serverConfig.AllowedGrantTypes = []gooauth.GrantType{gooauth.AuthorizationCode, gooauth.Refreshing}
 	serverConfig.AllowedCodeChallengeMethods = []gooauth.CodeChallengeMethod{gooauth.CodeChallengeS256}
 	oauthServer := gooauthserver.NewServer(serverConfig, manager)
-	oauthServer.SetClientInfoHandler(publicClientInfo)
+	oauthServer.SetClientInfoHandler(func(r *http.Request) (string, string, error) {
+		id, secret, err := clientCredentials(r)
+		expected := sha256.Sum256([]byte(cfg.ClientSecret))
+		provided := sha256.Sum256([]byte(secret))
+		if err != nil || id != cfg.ClientID || subtle.ConstantTimeCompare(provided[:], expected[:]) != 1 {
+			return "", "", gooautherrors.ErrInvalidClient
+		}
+		return id, secret, nil
+	})
+	oauthServer.SetRefreshingValidationHandler(func(token gooauth.TokenInfo) (bool, error) {
+		return token.GetClientID() == cfg.ClientID, nil
+	})
 	oauthServer.SetAuthorizeScopeHandler(func(_ http.ResponseWriter, r *http.Request) (string, error) {
 		scope := strings.Join(strings.Fields(r.FormValue("scope")), " ")
 		if !validScopes(scope) {
@@ -161,7 +171,7 @@ func New(cfg Config) (*Server, error) {
 		return validScopes(request.Scope) && scopeSubset(request.Scope, oldScope), nil
 	})
 	oauthServer.SetUserAuthorizationHandler(func(http.ResponseWriter, *http.Request) (string, error) {
-		return "codeforge", nil
+		return geminiPrincipal, nil
 	})
 
 	return &Server{
@@ -171,9 +181,8 @@ func New(cfg Config) (*Server, error) {
 		resourceMetadataURL: publicURL + "/.well-known/oauth-protected-resource/mcp",
 		oauth:               oauthServer,
 		manager:             manager,
-		clients:             clients,
-		metadataClient:      metadataClient,
-		clientCache:         make(map[string]cachedClient),
+		clientID:            cfg.ClientID,
+		redirectURI:         cfg.RedirectURI,
 		logger:              logger,
 	}, nil
 }
@@ -213,8 +222,7 @@ func (s *Server) handleAuthorizationMetadata(w http.ResponseWriter, r *http.Requ
 		"response_types_supported":              []string{"code"},
 		"grant_types_supported":                 []string{"authorization_code", "refresh_token"},
 		"code_challenge_methods_supported":      []string{"S256"},
-		"token_endpoint_auth_methods_supported": []string{"none"},
-		"client_id_metadata_document_supported": true,
+		"token_endpoint_auth_methods_supported": []string{"client_secret_basic", "client_secret_post"},
 		"scopes_supported":                      []string{requiredScope, offlineAccessScope},
 	})
 }
@@ -229,7 +237,7 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid authorization request", http.StatusBadRequest)
 		return
 	}
-	if err := s.validateAuthorizationRequest(r.Context(), r.Form); err != nil {
+	if err := s.validateAuthorizationRequest(r.Form); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -237,7 +245,7 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 		s.renderLogin(w, r.Form, "")
 		return
 	}
-	providedHash := sha256.Sum256([]byte(r.FormValue("password")))
+	providedHash := sha256.Sum256([]byte(r.PostForm.Get("password")))
 	expectedHash := sha256.Sum256([]byte(s.password))
 	if subtle.ConstantTimeCompare(providedHash[:], expectedHash[:]) != 1 {
 		s.logger.WarnContext(r.Context(), "OAuth login rejected", "remote_addr", r.RemoteAddr)
@@ -248,11 +256,31 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Form.Del("password")
 	r.PostForm.Del("password")
-	if err := s.oauth.HandleAuthorizeRequest(w, r); err != nil {
+	if err := s.oauth.HandleAuthorizeRequest(authorizationNavigation{w}, r); err != nil {
 		s.logger.WarnContext(r.Context(), "OAuth authorization failed", "error", err)
 		http.Error(w, "authorization failed", http.StatusBadRequest)
 	}
 }
+
+// End the form submission on CodeForge so the browser's form-action policy
+// does not apply to Google's callback or its subsequent redirects.
+type authorizationNavigation struct{ http.ResponseWriter }
+
+func (w authorizationNavigation) WriteHeader(status int) {
+	location := w.Header().Get("Location")
+	if status != http.StatusFound || location == "" {
+		w.ResponseWriter.WriteHeader(status)
+		return
+	}
+	w.Header().Del("Location")
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_ = authorizationCompleteTemplate.Execute(w.ResponseWriter, location)
+}
+
+var authorizationCompleteTemplate = template.Must(template.New("authorization-complete").Parse(`<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Return to Gemini</title>
+<meta http-equiv="refresh" content="0;url={{.}}"></head>
+<body><p><a href="{{.}}">Return to Gemini</a></p></body></html>`))
 
 func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -264,25 +292,12 @@ func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
 		return
 	}
-	if r.FormValue("resource") != s.resourceURL {
+	if resource := r.FormValue("resource"); resource != "" && resource != s.resourceURL {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_target", "error_description": "resource must identify the CodeForge MCP endpoint"})
 		return
 	}
-	metadata, err := s.resolveClient(r.Context(), r.FormValue("client_id"))
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_client", "error_description": err.Error()})
-		return
-	}
-	registeredRedirect := metadata.RedirectURIs[0]
-	if requestedRedirect := r.FormValue("redirect_uri"); requestedRedirect != "" {
-		if !contains(metadata.RedirectURIs, requestedRedirect) {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant", "error_description": "redirect_uri is not registered in the client metadata document"})
-			return
-		}
-		registeredRedirect = requestedRedirect
-	}
-	if err := s.clients.Set(r.FormValue("client_id"), &models.Client{ID: r.FormValue("client_id"), Domain: registeredRedirect, Public: true}); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_client"})
+	if r.FormValue("grant_type") == "authorization_code" && r.FormValue("redirect_uri") != s.redirectURI {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant", "error_description": "redirect_uri must match the configured Gemini callback"})
 		return
 	}
 	if err := s.oauth.HandleTokenRequest(w, r); err != nil {
@@ -292,7 +307,7 @@ func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) verifyToken(ctx context.Context, raw string, _ *http.Request) (*mcpauth.TokenInfo, error) {
 	token, err := s.manager.LoadAccessToken(ctx, raw)
-	if err != nil || token == nil {
+	if err != nil || token == nil || token.GetClientID() != s.clientID {
 		return nil, mcpauth.ErrInvalidToken
 	}
 	extended, ok := token.(gooauth.ExtendableTokenInfo)
@@ -306,25 +321,21 @@ func (s *Server) verifyToken(ctx context.Context, raw string, _ *http.Request) (
 	return &mcpauth.TokenInfo{
 		Scopes:     strings.Fields(token.GetScope()),
 		Expiration: token.GetAccessCreateAt().Add(token.GetAccessExpiresIn()),
-		UserID:     token.GetUserID(),
+		UserID:     geminiPrincipal,
 	}, nil
 }
 
-func (s *Server) validateAuthorizationRequest(ctx context.Context, form url.Values) error {
-	metadata, err := s.resolveClient(ctx, form.Get("client_id"))
-	if err != nil {
-		return err
+func (s *Server) validateAuthorizationRequest(form url.Values) error {
+	if form.Get("client_id") != s.clientID {
+		return errors.New("client_id is not registered")
 	}
-	if !contains(metadata.RedirectURIs, form.Get("redirect_uri")) {
-		return errors.New("redirect_uri is not registered in the client metadata document")
-	}
-	if err := s.clients.Set(form.Get("client_id"), &models.Client{ID: form.Get("client_id"), Domain: form.Get("redirect_uri"), Public: true}); err != nil {
-		return errors.New("could not register OAuth client")
+	if form.Get("redirect_uri") != s.redirectURI {
+		return errors.New("redirect_uri must match the configured Gemini callback")
 	}
 	if form.Get("response_type") != "code" {
 		return errors.New("response_type must be code")
 	}
-	if form.Get("resource") != s.resourceURL {
+	if resource := form.Get("resource"); resource != "" && resource != s.resourceURL {
 		return errors.New("resource must identify the CodeForge MCP endpoint")
 	}
 	if form.Get("code_challenge_method") != "S256" || strings.TrimSpace(form.Get("code_challenge")) == "" {
@@ -333,104 +344,23 @@ func (s *Server) validateAuthorizationRequest(ctx context.Context, form url.Valu
 	if strings.TrimSpace(form.Get("state")) == "" {
 		return errors.New("state is required")
 	}
+	if form.Get("scope") == "" {
+		form.Set("scope", requiredScope)
+	}
 	if !validScopes(form.Get("scope")) {
 		return errors.New("scope must include codeforge:tools and may include offline_access")
 	}
 	return nil
 }
 
-func (s *Server) resolveClient(ctx context.Context, clientID string) (clientMetadata, error) {
-	parsed, err := url.Parse(clientID)
-	if err != nil || parsed.Scheme != "https" || parsed.Hostname() != "chatgpt.com" || parsed.Port() != "" || parsed.Path == "" || parsed.Path == "/" || parsed.RawQuery != "" || parsed.Fragment != "" || parsed.User != nil {
-		return clientMetadata{}, errors.New("client_id must be a valid https://chatgpt.com metadata document URL")
+func validGeminiRedirect(redirect *url.URL) bool {
+	switch redirect.Host {
+	case "oauth-redirect.googleusercontent.com", "oauth-redirect-sandbox.googleusercontent.com", "oauth-redirect-test.googleusercontent.com":
+		path := strings.Split(redirect.Path, "/")
+		return len(path) == 3 && (path[1] == "r" || path[1] == "a") && path[2] != "" && path[2] != "." && path[2] != ".."
+	default:
+		return false
 	}
-
-	s.cacheMu.Lock()
-	if cached, ok := s.clientCache[clientID]; ok && time.Now().Before(cached.expires) {
-		s.cacheMu.Unlock()
-		return cached.metadata, nil
-	}
-	s.cacheMu.Unlock()
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, clientID, nil)
-	if err != nil {
-		return clientMetadata{}, errors.New("invalid client metadata request")
-	}
-	req.Header.Set("Accept", "application/json")
-	resp, err := s.metadataClient.Do(req)
-	if err != nil {
-		return clientMetadata{}, errors.New("could not fetch client metadata document")
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return clientMetadata{}, errors.New("client metadata document returned a non-200 response")
-	}
-	contentType := strings.ToLower(resp.Header.Get("Content-Type"))
-	if !strings.Contains(contentType, "application/json") && !strings.Contains(contentType, "+json") {
-		return clientMetadata{}, errors.New("client metadata document must be JSON")
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxMetadataBytes+1))
-	if err != nil || len(body) > maxMetadataBytes {
-		return clientMetadata{}, errors.New("client metadata document is too large or unreadable")
-	}
-	var metadata clientMetadata
-	if err := json.Unmarshal(body, &metadata); err != nil {
-		return clientMetadata{}, errors.New("client metadata document contains invalid JSON")
-	}
-	if err := validateClientMetadata(clientID, metadata); err != nil {
-		return clientMetadata{}, err
-	}
-	if err := s.clients.Set(clientID, &models.Client{ID: clientID, Domain: metadata.RedirectURIs[0], Public: true}); err != nil {
-		return clientMetadata{}, errors.New("could not register OAuth client")
-	}
-
-	s.cacheMu.Lock()
-	if len(s.clientCache) >= 64 {
-		clear(s.clientCache)
-	}
-	s.clientCache[clientID] = cachedClient{metadata: metadata, expires: time.Now().Add(5 * time.Minute)}
-	s.cacheMu.Unlock()
-	return metadata, nil
-}
-
-func validateClientMetadata(clientID string, metadata clientMetadata) error {
-	if metadata.ClientID != clientID || strings.TrimSpace(metadata.ClientName) == "" || len(metadata.RedirectURIs) == 0 {
-		return errors.New("client metadata document is missing required fields or has a mismatched client_id")
-	}
-	if !contains(metadata.GrantTypes, "authorization_code") || !contains(metadata.ResponseTypes, "code") {
-		return errors.New("client metadata document does not support the authorization code flow")
-	}
-	authMethods := metadata.TokenEndpointAuthMethods
-	if len(metadata.TokenEndpointAuthMethod) > 0 {
-		var methods []string
-		if err := json.Unmarshal(metadata.TokenEndpointAuthMethod, &methods); err != nil {
-			var method string
-			if err := json.Unmarshal(metadata.TokenEndpointAuthMethod, &method); err != nil {
-				return errors.New("client metadata document has an invalid token endpoint authentication method")
-			}
-			methods = []string{method}
-		}
-		authMethods = append(authMethods, methods...)
-	}
-	if !contains(authMethods, "none") {
-		return errors.New("client metadata document must support public token exchange")
-	}
-	for _, redirectURI := range metadata.RedirectURIs {
-		parsed, err := url.Parse(redirectURI)
-		if err != nil || parsed.Scheme != "https" || parsed.Hostname() != "chatgpt.com" || parsed.Port() != "" || parsed.Path == "" || parsed.Fragment != "" || parsed.User != nil {
-			return errors.New("client metadata document contains an invalid redirect URI")
-		}
-	}
-	return nil
-}
-
-func contains(values []string, target string) bool {
-	for _, value := range values {
-		if value == target {
-			return true
-		}
-	}
-	return false
 }
 
 func (s *Server) renderLogin(w http.ResponseWriter, form url.Values, message string) {
@@ -461,15 +391,23 @@ var loginTemplate = template.Must(template.New("login").Parse(`<!doctype html>
 body{font:16px/1.5 system-ui,sans-serif;background:#111827;color:#f9fafb;display:grid;min-height:100vh;place-items:center;margin:0}
 main{width:min(28rem,calc(100% - 2rem));background:#1f2937;padding:2rem;border:1px solid #374151;border-radius:12px;box-sizing:border-box}
 label,input,button{display:block;width:100%;box-sizing:border-box}input,button{font:inherit;padding:.75rem;border-radius:7px}input{margin:.5rem 0 1rem;border:1px solid #6b7280;background:#111827;color:#fff}button{border:0;background:#60a5fa;color:#0b1220;font-weight:700;cursor:pointer}.error{color:#fca5a5}
-</style></head><body><main><h1>CodeForge</h1><p>Enter the CodeForge API key to authorize ChatGPT.</p>{{if .Message}}<p class="error" role="alert">{{.Message}}</p>{{end}}
-<form method="post">{{range .Fields}}<input type="hidden" name="{{.Name}}" value="{{.Value}}">{{end}}<label for="password">API key</label><input id="password" name="password" type="password" required autocomplete="current-password" autofocus><button type="submit">Authorize</button></form></main></body></html>`))
+</style></head><body><main><h1>CodeForge</h1><p>Enter the CodeForge API key to authorize Gemini.</p>{{if .Message}}<p class="error" role="alert">{{.Message}}</p>{{end}}
+<form method="post" action="/oauth/authorize">{{range .Fields}}<input type="hidden" name="{{.Name}}" value="{{.Value}}">{{end}}<label for="password">API key</label><input id="password" name="password" type="password" required autocomplete="current-password" autofocus><button type="submit">Authorize</button></form></main></body></html>`))
 
-func publicClientInfo(r *http.Request) (string, string, error) {
-	clientID := r.FormValue("client_id")
-	if clientID == "" {
+func clientCredentials(r *http.Request) (string, string, error) {
+	if r.Header.Get("Authorization") == "" {
+		return r.PostForm.Get("client_id"), r.PostForm.Get("client_secret"), nil
+	}
+	id, secret, ok := r.BasicAuth()
+	if !ok || r.Form.Has("client_id") || r.Form.Has("client_secret") {
 		return "", "", gooautherrors.ErrInvalidClient
 	}
-	return clientID, "", nil
+	id, err := url.QueryUnescape(id)
+	if err != nil {
+		return "", "", gooautherrors.ErrInvalidClient
+	}
+	secret, err = url.QueryUnescape(secret)
+	return id, secret, err
 }
 
 func validScopes(scope string) bool {
@@ -506,7 +444,7 @@ func scopeSubset(requested, granted string) bool {
 func securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self' https://chatgpt.com; frame-ancestors 'none'")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")

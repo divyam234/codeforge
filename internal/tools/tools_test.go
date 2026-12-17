@@ -90,7 +90,17 @@ func call(t *testing.T, session *sdkmcp.ClientSession, name string, args map[str
 	if !ok || envelope["status"] != "ok" {
 		t.Fatalf("tool %s returned invalid response envelope: %#v", name, result.StructuredContent)
 	}
-	result.StructuredContent = envelope["result"]
+	// The official client now preserves JSON numbers. Normalize through the
+	// wire format to keep the existing value assertions transport-independent.
+	raw, err := json.Marshal(envelope["result"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var normalized any
+	if err := json.Unmarshal(raw, &normalized); err != nil {
+		t.Fatal(err)
+	}
+	result.StructuredContent = normalized
 	return result
 }
 

@@ -144,6 +144,7 @@ func (s *Store) init(ctx context.Context) error {
 			PRIMARY KEY(workspace_id, tool, operation_id),
 			FOREIGN KEY(workspace_id) REFERENCES workspaces(id)
 		)`,
+		taskTimingSchema,
 	} {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("initialize sqlite schema: %w", err)
@@ -227,12 +228,28 @@ func (s *Store) SaveTodoJSON(ctx context.Context, workspaceID, data, status stri
 	if strings.TrimSpace(data) == "" {
 		data = "[]"
 	}
-	now := time.Now().UTC().Unix()
-	_, err := s.db.ExecContext(ctx, `INSERT INTO todos (workspace_id, data, status, created_at, updated_at)
+	now := time.Now().UTC()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var oldData string
+	err = tx.QueryRowContext(ctx, "SELECT data FROM todos WHERE workspace_id=?", workspaceID).Scan(&oldData)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO todos (workspace_id, data, status, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT(workspace_id) DO UPDATE SET data = excluded.data, status = excluded.status, updated_at = excluded.updated_at`,
-		workspaceID, data, status, now, now)
-	return err
+		workspaceID, data, status, now.Unix(), now.Unix())
+	if err != nil {
+		return err
+	}
+	if err := updateTaskClock(ctx, tx, workspaceID, oldData, data, status, now); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) TodoJSON(ctx context.Context, workspaceID string) (TodoRecord, bool, error) {

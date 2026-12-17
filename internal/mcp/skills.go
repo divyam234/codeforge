@@ -2,7 +2,6 @@ package mcp
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -15,7 +14,9 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"encoding/base64"
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/panyam/mcpkit/core"
 )
 
 const (
@@ -99,32 +100,23 @@ func AddSkill(s *Server, skill Skill) error {
 		if err := registerSkillMethods(s); err != nil {
 			return err
 		}
-		s.capabilities.AddExtension(SkillsExtensionID, nil)
+		s.sdk.RegisterExtension(skillExtension{})
 		s.skills.methodsRegistered = true
 	}
 
 	for _, file := range files {
 		file := file
-		resource := &sdkmcp.Resource{
-			URI:      file.URI,
-			Name:     resourceName(file.URI),
-			MIMEType: file.MIMEType,
-			Size:     int64(len(file.Content)),
-		}
-		s.sdk.AddResource(resource, func(_ context.Context, req *sdkmcp.ReadResourceRequest) (*sdkmcp.ReadResourceResult, error) {
-			if req.Params.URI != file.URI {
-				return nil, sdkmcp.ResourceNotFoundError(req.Params.URI)
-			}
-			contents := &sdkmcp.ResourceContents{URI: file.URI, MIMEType: file.MIMEType}
+		size := int64(len(file.Content))
+		resource := core.ResourceDef{URI: file.URI, Name: resourceName(file.URI), MimeType: file.MIMEType, Size: &size}
+		s.sdk.RegisterResource(resource, func(_ core.ResourceContext, req core.ResourceRequest) (core.ResourceResult, error) {
+			contents := core.ResourceReadContent{URI: file.URI, MimeType: file.MIMEType}
 			if isTextResource(file.MIMEType, file.Content) {
 				contents.Text = string(file.Content)
 			} else {
-				contents.Blob = bytes.Clone(file.Content)
+				contents.Blob = base64.StdEncoding.EncodeToString(file.Content)
 			}
-			return &sdkmcp.ReadResourceResult{
-				Cacheable: sdkmcp.Cacheable{TTLMs: skillsCacheTTLMs, CacheScope: "public"},
-				Contents:  []*sdkmcp.ResourceContents{contents},
-			}, nil
+			ttl := skillsCacheTTLMs
+			return core.ResourceResult{TTLMs: &ttl, CacheScope: "public", Contents: []core.ResourceReadContent{contents}}, nil
 		})
 	}
 
@@ -132,17 +124,39 @@ func AddSkill(s *Server, skill Skill) error {
 	return nil
 }
 
+type skillExtension struct{}
+
+func (skillExtension) Extension() core.Extension {
+	return core.Extension{ID: SkillsExtensionID, Settings: map[string]any{}}
+}
+
 func registerSkillMethods(s *Server) error {
-	if err := sdkmcp.AddReceivingCustomMethod[*ListSkillsParams, *ListSkillsResult](s.sdk, "skills/list", func(_ context.Context, _ *sdkmcp.ServerSession, params *ListSkillsParams) (*ListSkillsResult, error) {
-		return s.listSkills(params)
-	}); err != nil {
-		return fmt.Errorf("register skills/list: %w", err)
-	}
-	if err := sdkmcp.AddReceivingCustomMethod[*GetSkillParams, *GetSkillResult](s.sdk, "skills/get", func(_ context.Context, _ *sdkmcp.ServerSession, params *GetSkillParams) (*GetSkillResult, error) {
-		return s.getSkill(params)
-	}); err != nil {
-		return fmt.Errorf("register skills/get: %w", err)
-	}
+	s.sdk.HandleMethod("skills/list", func(_ core.MethodContext, id json.RawMessage, raw json.RawMessage) *core.Response {
+		var p ListSkillsParams
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &p); err != nil {
+				return core.NewErrorResponse(id, -32602, err.Error())
+			}
+		}
+		out, err := s.listSkills(&p)
+		if err != nil {
+			return core.NewErrorResponse(id, -32602, err.Error())
+		}
+		return core.NewResponse(id, out)
+	})
+	s.sdk.HandleMethod("skills/get", func(_ core.MethodContext, id json.RawMessage, raw json.RawMessage) *core.Response {
+		var p GetSkillParams
+		if len(raw) > 0 {
+			if err := json.Unmarshal(raw, &p); err != nil {
+				return core.NewErrorResponse(id, -32602, err.Error())
+			}
+		}
+		out, err := s.getSkill(&p)
+		if err != nil {
+			return core.NewErrorResponse(id, -32602, err.Error())
+		}
+		return core.NewResponse(id, out)
+	})
 	return nil
 }
 

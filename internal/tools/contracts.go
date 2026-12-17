@@ -79,18 +79,22 @@ type JobStatusInput struct {
 
 type JobControlInput struct {
 	CWDInput
-	Action         string               `json:"action" jsonschema:"Job mutation: start, write, signal, restart, cancel, or forget."`
-	ID             string               `json:"id,omitempty" jsonschema:"Retained process session ID or stable name; required except for start."`
-	Name           string               `json:"name,omitempty" jsonschema:"Optional stable name for action=start, unique until the process is forgotten."`
-	Command        string               `json:"command,omitempty"`
-	Argv           []string             `json:"argv,omitempty"`
-	Environment    map[string]string    `json:"environment,omitempty"`
-	TimeoutSeconds int                  `json:"timeout_seconds,omitempty"`
-	Ready          *proc.ReadyCondition `json:"ready,omitempty" jsonschema:"Optional log/port readiness conditions for action=start."`
-	Restart        string               `json:"restart,omitempty" jsonschema:"Automatic restart policy for action=start: no, on-failure, or always."`
-	Input          string               `json:"input,omitempty"`
-	CloseAfter     bool                 `json:"close_after,omitempty"`
-	Signal         string               `json:"signal,omitempty" jsonschema:"Process-tree signal for action=signal: SIGINT, SIGTERM, SIGHUP, SIGQUIT, or SIGKILL."`
+	Action          string               `json:"action" jsonschema:"Job mutation: start, write, resize, signal, restart, cancel, or forget."`
+	ID              string               `json:"id,omitempty" jsonschema:"Retained process session ID or stable name; required except for start."`
+	Name            string               `json:"name,omitempty" jsonschema:"Optional stable name for action=start, unique until the process is forgotten."`
+	Command         string               `json:"command,omitempty"`
+	Argv            []string             `json:"argv,omitempty"`
+	Environment     map[string]string    `json:"environment,omitempty"`
+	TimeoutSeconds  int                  `json:"timeout_seconds,omitempty"`
+	Ready           *proc.ReadyCondition `json:"ready,omitempty" jsonschema:"Optional log/port readiness conditions for action=start."`
+	Restart         string               `json:"restart,omitempty" jsonschema:"Automatic restart policy for action=start: no, on-failure, or always."`
+	Input           string               `json:"input,omitempty"`
+	CloseAfter      bool                 `json:"close_after,omitempty"`
+	Signal          string               `json:"signal,omitempty" jsonschema:"Process-tree signal for action=signal: SIGINT, SIGTERM, SIGHUP, SIGQUIT, or SIGKILL."`
+	PTY             bool                 `json:"pty,omitempty" jsonschema:"Allocate a Linux interactive PTY for start."`
+	Rows            int                  `json:"rows,omitempty"`
+	Cols            int                  `json:"cols,omitempty"`
+	ExpectedSeconds int                  `json:"expected_seconds,omitempty"`
 }
 
 func (r *Registry) astPreview(ctx context.Context, input AstPreviewInput) (AstEditOutput, error) {
@@ -148,5 +152,6 @@ func (r *Registry) jobControl(ctx context.Context, input JobControlInput) (JobOu
 		Command: input.Command, Argv: input.Argv, Environment: input.Environment,
 		TimeoutSeconds: input.TimeoutSeconds, Ready: input.Ready, Restart: input.Restart,
 		Input: input.Input, CloseAfter: input.CloseAfter, Signal: input.Signal,
+		PTY: input.PTY, Rows: input.Rows, Cols: input.Cols, ExpectedSeconds: input.ExpectedSeconds,
 	})
 }

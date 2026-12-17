@@ -8,12 +8,15 @@ VERSION := env_var_or_default("VERSION", "dev")
 default:
     @just --list
 
+# Build the frontend with Bun; generated assets are embedded by Go.
+frontend:
+    cd web && bun install --frozen-lockfile && bun run check && bun run build
 # Run the MCP server, loading .env first when present.
-run:
+run: frontend
     go run {{MAIN}}
 
 # Build a local binary.
-build:
+build: frontend
     mkdir -p {{DIST}}
     go build -trimpath -ldflags "-s -w -X main.version={{VERSION}}" -o {{DIST}}/{{APP}} {{MAIN}}
 
@@ -27,7 +30,7 @@ check:
     go test ./...
 
 # Build a release binary. Set VERSION=x.y.z to stamp a release version.
-release: test
+release: frontend test
     mkdir -p {{DIST}}
     CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version={{VERSION}}" -o {{DIST}}/{{APP}} {{MAIN}}
 

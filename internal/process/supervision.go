@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/creack/pty"
 	"net"
 	"os"
 	"os/exec"
@@ -100,6 +101,14 @@ func (m *Manager) prepareCommand(ctx context.Context, req StartRequest, cwd stri
 	}
 	cmd.Cancel = func() error { return killProcess(cmd) }
 	cmd.WaitDelay = 2 * time.Second
+	if req.PTY {
+		if m.policy != "unrestricted" {
+			return nil, "", nil, errors.New("PTY requires unrestricted command policy")
+		}
+		cmd.SysProcAttr = nil
+		cmd.Env = append(cmd.Env, "TERM=xterm-256color")
+		return cmd, display, nil, nil
+	}
 	cmd.Stdout = output
 	cmd.Stderr = output
 	stdin, err := cmd.StdinPipe()
@@ -122,13 +131,27 @@ func (m *Manager) startGeneration(ctx context.Context, p *running) error {
 	if err != nil {
 		return err
 	}
-	if err := cmd.Start(); err != nil {
+	var terminal *os.File
+	var drain, drainStop chan struct{}
+	if p.request.PTY {
+		terminal, err = pty.StartWithSize(cmd, &pty.Winsize{Rows: 24, Cols: 100})
+		if err != nil {
+			return err
+		}
+		stdin = terminal
+		drain = make(chan struct{})
+		drainStop = make(chan struct{})
+		go drainTerminal(terminal, p.output, drainStop, drain)
+	} else if err := cmd.Start(); err != nil {
 		_ = stdin.Close()
 		return err
 	}
 	p.mu.Lock()
 	p.cmd = cmd
 	p.stdin = stdin
+	p.terminal = terminal
+	p.drain = drain
+	p.drainStop = drainStop
 	p.command = display
 	p.generation++
 	p.status = "running"

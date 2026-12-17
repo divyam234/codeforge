@@ -135,17 +135,21 @@ func jobStatusInputSchema(schema *jsonschema.Schema) {
 }
 
 func jobControlInputSchema(schema *jsonschema.Schema) {
-	setEnumRecursive(schema, "action", "start", "write", "signal", "restart", "cancel", "forget")
+	setEnumRecursive(schema, "action", "start", "write", "signal", "resize", "restart", "cancel", "forget")
 	setEnumRecursive(schema, "restart", "no", "on-failure", "always")
 	setEnumRecursive(schema, "signal", "SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT", "SIGKILL")
 	setMinItemsRecursive(schema, "argv", 1)
 	setNumberBoundsRecursive(schema, "timeout_seconds", 1, 3600)
 	setStringBoundsRecursive(schema, "name", 1, 64, `^[A-Za-z0-9._-]+$`)
 	appendConditional(schema, "start", &jsonschema.Schema{OneOf: commandOrArgvSchemas()})
-	for _, action := range []string{"write", "signal", "restart", "cancel", "forget"} {
+	for _, action := range []string{"write", "signal", "resize", "restart", "cancel", "forget"} {
 		appendConditional(schema, action, &jsonschema.Schema{Required: []string{"id"}})
 	}
 	appendConditional(schema, "signal", &jsonschema.Schema{Required: []string{"signal"}})
+	appendConditional(schema, "resize", &jsonschema.Schema{Required: []string{"rows", "cols"}})
+	setNumberBoundsRecursive(schema, "rows", 1, 1000)
+	setNumberBoundsRecursive(schema, "cols", 1, 1000)
+	setNumberBoundsRecursive(schema, "expected_seconds", 1, 86400)
 }
 
 func commandOrArgvSchemas() []*jsonschema.Schema {

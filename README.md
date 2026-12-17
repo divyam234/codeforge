@@ -1,8 +1,8 @@
 # CodeForge
 
-CodeForge is a compact, model-neutral coding harness written in Go. ChatGPT or another MCP client performs the reasoning; CodeForge advertises 16 first-class MCP tools covering workspace/file/search/command operations and development workflows.
+CodeForge is a compact, model-neutral coding harness written in Go. Gemini or another MCP client performs the reasoning; CodeForge advertises 16 first-class MCP tools covering workspace/file/search/command operations and development workflows.
 
-It uses the official `github.com/modelcontextprotocol/go-sdk` (currently `v1.8.0-pre.2`) and runs as a streamable HTTP MCP server on port 8080. Logs go to stderr.
+It uses `github.com/panyam/mcpkit` for its Streamable HTTP MCP server on port 8080, including MCP 2.0 and legacy initialization. The official Go SDK remains in use for OAuth helpers and interoperability tests. Logs go to stderr.
 
 ## Recommended Workflow
 
@@ -49,7 +49,7 @@ All tools use the same inferred/transformed JSON schemas and persisted plan/buil
 
 `find` and `search` use `ripgrep` when `rg` is available on `PATH`, and otherwise use the built-in Go scanner. The ripgrep backend respects `.gitignore`, `.ignore`, and `.rgignore` by default, skips binary files, and supports hidden/ignored opt-ins plus exclusion globs. Results identify their backend and whether they were truncated. The native fallback preserves the same typed result shape but warns that it does not apply ignore files. Narrow a truncated query rather than paging through broad results.
 
-Top-level tools are registered through the Go SDK's generic `mcp.AddTool`. Their schemas encode enums, bounds, minimum array sizes, and relevant `oneOf`/conditional requirements. Successful calls use one uniform `structuredContent` envelope: `{status, summary, warnings?, truncated?, result}`; the typed tool-specific payload is always under `result`.
+Top-level tools are registered through CodeForge's generic `mcp.AddTool` adapter. Their schemas encode enums, bounds, minimum array sizes, and relevant `oneOf`/conditional requirements. Successful calls use one uniform `structuredContent` envelope: `{status, summary, warnings?, truncated?, result}`; the typed tool-specific payload is always under `result`.
 
 ## HTTP Endpoint
 
@@ -64,20 +64,48 @@ The HTTP server exposes:
 
 `/healthz` and `/readyz` remain suitable for platform probes. `/metrics`, `/mcp`, and the root endpoint use the configured CodeForge authentication. For clients that support static credentials, set `CODEFORGE_API_KEY` to require `Authorization: Bearer <key>` or `X-API-Key: <key>`. If no authentication variables are configured, HTTP authentication is disabled.
 
-### ChatGPT OAuth
+### Gemini Connected Apps OAuth
 
-ChatGPT does not send custom API keys. CodeForge can host a minimal single-user OAuth authorization server using authorization code, mandatory PKCE S256, opaque one-hour access tokens, rotating 30-day refresh tokens, RFC 9728 protected-resource metadata, and persistent token storage at `CODEFORGE_STATE_DIR/oauth.db`.
+CodeForge hosts a single-user OAuth server for a pre-registered Gemini Connected Apps client. It uses authorization code with PKCE S256, opaque one-hour access tokens, and a stable refresh token whose 30-day lifetime renews on use. Tokens are stored in `CODEFORGE_STATE_DIR/oauth-gemini.db`.
 
 Configure:
 
 ```bash
 export CODEFORGE_API_KEY='a-long-random-login-password'
 export CODEFORGE_PUBLIC_URL='https://codeforge.example.com'
+export CODEFORGE_GEMINI_CLIENT_ID='codeforge-gemini'
+export CODEFORGE_GEMINI_CLIENT_SECRET='a-separate-long-random-client-secret'
+export CODEFORGE_GEMINI_REDIRECT_URI='https://oauth-redirect.googleusercontent.com/r/your-exact-app-callback'
 ```
 
-In ChatGPT Developer mode, create an OAuth MCP app using `${CODEFORGE_PUBLIC_URL}/mcp`. CodeForge supports Client ID Metadata Documents (CIMD), so it discovers and validates ChatGPT's client ID and callback URI automatically. On first authorization, CodeForge displays a browser login page where you enter `CODEFORGE_API_KEY`. The API key is not sent to ChatGPT.
+Use the exact callback provided by [Google Connected Apps](https://developers.google.com/connected-apps/mcp/oauth) for your app. In Gemini, add `${CODEFORGE_PUBLIC_URL}/mcp` under Connected Apps → Custom apps, and enter the client ID and secret under Advanced features. In Developer Mode, select Manual Client Registration. If configuring scopes manually, request `codeforge:tools` (optionally with `offline_access`). On first authorization, enter `CODEFORGE_API_KEY` on CodeForge's login page; Gemini only receives the OAuth tokens.
 
 OAuth mode requires an externally reachable HTTPS URL. When enabled, direct API-key bearer access is disabled so it cannot bypass OAuth. The OAuth discovery endpoints and login/token endpoints remain public; MCP calls require an audience-bound `codeforge:tools` access token.
+
+## Web control center
+
+Open `/dashboard/` on the same CodeForge server (for example, `http://localhost:8080/dashboard/` or `${CODEFORGE_PUBLIC_URL}/dashboard/`). Sign in with the configured `CODEFORGE_API_KEY`. The dashboard is disabled without a password and requires HTTPS or loopback access. Its separate short-lived, HttpOnly, SameSite browser session does not issue or expose MCP OAuth tokens. MCP authentication is unchanged.
+
+- Overview, activity sources, tool-call history and tool schemas
+- Live retained jobs with Ghostty Web (WASM), cursor-based output, interactive PTY input and resize (or pipe mode), signals, restart, cancellation and forget
+- Workspace inspection, persisted plans, plan approval/build transitions and todo management
+- MCP event subscription verification and latest delivery health, runtime diagnostics and historical named-job ETA
+
+The UI uses React, TypeScript, Vite and Bun. Build with `just frontend`, or run `cd web && bun install --frozen-lockfile && bun run check && bun run build`. The generated files under `internal/dashboard/dist` are embedded into the Go executable. `just build`, `just run` and the release workflow rebuild them. Bun/Node are not needed to run the released executable.
+
+The journal distinguishes dashboard actions from uncorrelated MCP calls. It records tool name, workspace argument, operation, timing, status, argument names, payload sizes and retained job ID. It retains approximately 20,000 recent completed calls. Detailed payload capture is off by default; enable it under System to retain bounded argument and response previews (64 KiB each, 500 calls). Structured sensitive fields are redacted; free text may still contain secrets. Clear payloads disables capture and deletes the previews. Existing job buffers remain available while retained. Last activity does not indicate whether a client is connected.
+
+For a running job, ETA uses an optional expected runtime or at least three successful recorded runs of the same named job in the same cwd. Plan/task percentage is based on completed tasks. A rough remaining-workload estimate uses the observed average wall-clock duration of at least three started-and-completed tasks in that workspace, multiplied by the remaining task count; a manual task baseline is available before historical data exists. Estimates are not promised finish times. New jobs can use a real Linux PTY, keyboard input and browser-driven resize with unrestricted command policy; ordinary commands retain pipe mode. Subscription health is not a confirmation that a model resumed. Dashboard actions pass through the existing MCP tool schemas and plan/build policy; job control uses the actual retained job cwd.
+
+## MCP Events for retained jobs
+
+Authenticated clients that support the standard MCP Events extension can subscribe to `job.finished`. Subscription filters require the exact `cwd` (relative to the workspace root or absolute within it); optional `name` and `session_id` narrow delivery further. Subscribe before starting work to avoid missing a fast job.
+
+A promoted `bash` command or explicitly retained `job_control start` emits one terminal event after the final process generation exits. Successful, failed, cancelled and timed-out jobs are covered. Foreground commands do not emit events. Payloads carry the job ID, cwd, status, generation, exit code and finish time, not the command or logs. Use `job_status` to retrieve the actual output.
+
+Clients without event support can poll or wait with `job_status`.
+
+Subscriptions and callback verification state persist in the CodeForge SQLite state database. Webhooks use Standard Webhooks signing, HTTPS, endpoint challenge verification, private-network blocking and bounded retries. Unauthenticated subscriptions are rejected. Job events are live, cursorless notifications; job processes and undelivered events do not survive a server restart.
 
 ## MCP Skills
 

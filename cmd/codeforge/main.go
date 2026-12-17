@@ -11,6 +11,7 @@ import (
 	"syscall"
 
 	"github.com/divyam234/codeforge/internal/config"
+	"github.com/divyam234/codeforge/internal/dashboard"
 	"github.com/divyam234/codeforge/internal/mcp"
 	codeforgeoauth "github.com/divyam234/codeforge/internal/oauth"
 	proc "github.com/divyam234/codeforge/internal/process"
@@ -62,6 +63,10 @@ func run() int {
 		return 2
 	}
 	defer store.Close()
+	if err := store.InitActivity(context.Background()); err != nil {
+		logger.Error("activity storage error", "error", err)
+		return 2
+	}
 	if _, err := store.TouchWorkspace(context.Background(), cfg.WorkspaceRoot); err != nil {
 		logger.Error("workspace storage error", "error", err)
 		return 2
@@ -73,6 +78,7 @@ func run() int {
 		serverInstructions,
 		logger,
 	)
+	server.SetActivityStore(store)
 	if err := server.SetAnnotationProfile(cfg.AnnotationProfile); err != nil {
 		logger.Error("annotation profile error", "error", err)
 		return 2
@@ -83,6 +89,15 @@ func run() int {
 	}
 	if !cfg.OAuthEnabled() {
 		server.SetAPIKey(cfg.APIKey)
+	}
+	webhooks, err := store.Webhooks(context.Background())
+	if err != nil {
+		logger.Error("event storage error", "error", err)
+		return 2
+	}
+	if err := server.RegisterJobEvents(cfg.WorkspaceRoot, webhooks); err != nil {
+		logger.Error("event registration error", "error", err)
+		return 2
 	}
 	(&tools.Registry{
 		Root: cfg.WorkspaceRoot, RipgrepPath: ripgrepPath, MaxFileBytes: cfg.MaxFileBytes, MaxSearchResults: cfg.MaxSearchResults,
@@ -101,11 +116,13 @@ func run() int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	handler := server.HTTPHandler()
+	handler := server.HTTPHandler(cfg.PublicURL)
+	toolHandler := handler
 	authMode := "none"
 	if cfg.OAuthEnabled() {
 		oauthServer, err := codeforgeoauth.New(codeforgeoauth.Config{
 			PublicURL: cfg.PublicURL, Password: cfg.APIKey, StateDir: cfg.StateDir, Logger: logger,
+			ClientID: cfg.GeminiClientID, ClientSecret: cfg.GeminiClientSecret, RedirectURI: cfg.GeminiRedirectURI,
 		})
 		if err != nil {
 			logger.Error("OAuth configuration error", "error", err)
@@ -117,6 +134,11 @@ func run() int {
 		authMode = "api_key"
 	}
 
+	dashboardAPIKey := ""
+	if !cfg.OAuthEnabled() {
+		dashboardAPIKey = cfg.APIKey
+	}
+	handler = dashboard.New(dashboard.Config{Password: cfg.APIKey, PublicURL: cfg.PublicURL, Root: cfg.WorkspaceRoot, Version: version, Store: store, Processes: processes, MCP: server, Webhooks: webhooks, ToolHandler: toolHandler, APIKey: dashboardAPIKey}).Wrap(handler)
 	logger.Info("CodeForge starting", "transport", "http", "http_address", cfg.HTTPAddress, "http_auth", authMode, "workspace_root", cfg.WorkspaceRoot, "state_dir", cfg.StateDir, "annotation_profile", cfg.AnnotationProfile, "version", version)
 
 	if err := server.RunHTTP(ctx, cfg.HTTPAddress, handler); err != nil && !errors.Is(err, context.Canceled) && ctx.Err() == nil {

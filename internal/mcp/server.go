@@ -15,8 +15,13 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/divyam234/codeforge/internal/process"
+	"github.com/divyam234/codeforge/internal/storage"
 	"github.com/google/jsonschema-go/jsonschema"
-	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
+	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
+	"github.com/panyam/mcpkit/core"
+	kit "github.com/panyam/mcpkit/server"
+	"github.com/panyam/mcpkit/server/stateless"
 )
 
 const LatestProtocolVersion = "2026-07-28"
@@ -27,7 +32,7 @@ func SDKVersion() string {
 		return "unknown"
 	}
 	for _, dep := range info.Deps {
-		if dep.Path == "github.com/modelcontextprotocol/go-sdk" {
+		if dep.Path == "github.com/panyam/mcpkit" {
 			if dep.Replace != nil {
 				return dep.Replace.Version
 			}
@@ -38,36 +43,47 @@ func SDKVersion() string {
 }
 
 type Server struct {
-	sdk          *sdkmcp.Server
-	logger       *slog.Logger
-	capabilities *sdkmcp.ServerCapabilities
-	callSeq      atomic.Uint64
-	apiKey       string
+	sdk     *kit.Server
+	logger  *slog.Logger
+	callSeq atomic.Uint64
+	apiKey  string
 
 	mu                 sync.RWMutex
-	tools              map[string]*sdkmcp.Tool
+	tools              map[string]*core.ToolDef
 	skills             skillRegistry
 	registrationClosed bool
 	annotationProfile  string
 	readinessCheck     func(context.Context) error
 	metrics            *serverMetrics
+	jobYield           func(context.Context, process.JobCompletion) error
+	activity           *storage.Store
 }
 
-type minimumLevelHandler struct {
-	slog.Handler
-	level slog.Level
+// The outer OAuth middleware verifies bearer tokens before this adapter runs.
+// API-key authentication is checked by requireAPIKey and again for identity.
+type requestAuth struct{ server *Server }
+
+func (a requestAuth) Validate(r *http.Request) error {
+	a.server.mu.RLock()
+	key := a.server.apiKey
+	a.server.mu.RUnlock()
+	if key != "" && !validAPIKey(r, key) {
+		return &core.AuthError{Code: http.StatusUnauthorized, Message: "unauthorized"}
+	}
+	return nil
 }
 
-func (h minimumLevelHandler) Enabled(ctx context.Context, level slog.Level) bool {
-	return level >= h.level && h.Handler.Enabled(ctx, level)
-}
-
-func (h minimumLevelHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
-	return minimumLevelHandler{Handler: h.Handler.WithAttrs(attrs), level: h.level}
-}
-
-func (h minimumLevelHandler) WithGroup(name string) slog.Handler {
-	return minimumLevelHandler{Handler: h.Handler.WithGroup(name), level: h.level}
+func (a requestAuth) Claims(r *http.Request) *core.Claims {
+	if info := mcpauth.TokenInfoFromContext(r.Context()); info != nil && info.UserID != "" {
+		return &core.Claims{Subject: "oauth:" + info.UserID, Scopes: info.Scopes}
+	}
+	a.server.mu.RLock()
+	key := a.server.apiKey
+	a.server.mu.RUnlock()
+	if key != "" && validAPIKey(r, key) {
+		return &core.Claims{Subject: "api-key"}
+	}
+	return nil
 }
 
 func (s *Server) SetAPIKey(apiKey string) {
@@ -119,34 +135,29 @@ func NewServer(name, version, instructions string, logger *slog.Logger) *Server 
 	if logger == nil {
 		logger = slog.Default()
 	}
-	sdkLogger := slog.New(minimumLevelHandler{Handler: logger.Handler(), level: slog.LevelError})
-	capabilities := &sdkmcp.ServerCapabilities{}
-	return &Server{
-		logger:            logger,
-		capabilities:      capabilities,
-		annotationProfile: "sandbox-open",
-		metrics:           newServerMetrics(),
-		sdk: sdkmcp.NewServer(
-			&sdkmcp.Implementation{Name: name, Version: version},
-			&sdkmcp.ServerOptions{Instructions: instructions, Logger: sdkLogger, Capabilities: capabilities},
-		),
-		tools:  make(map[string]*sdkmcp.Tool),
+	s := &Server{
+		logger: logger, annotationProfile: "sandbox-open", metrics: newServerMetrics(),
+		tools:  make(map[string]*core.ToolDef),
 		skills: newSkillRegistry(),
 	}
+	s.sdk = kit.NewServer(core.Implementation{Name: name, Version: version},
+		kit.WithInstructions(instructions), kit.WithAuth(requestAuth{s}),
+		kit.WithToolTimeout(0), kit.WithMiddleware(s.recordActivity))
+	return s
 }
 
 func AddTool[In, Out any](s *Server, spec ToolSpec, handler func(context.Context, In) (Out, error)) {
-	addTool(s, spec, func(ctx context.Context, input In) (*sdkmcp.CallToolResult, Out, error) {
+	addTool(s, spec, func(ctx context.Context, input In) (*core.ToolResult, Out, error) {
 		output, err := handler(ctx, input)
 		return nil, output, err
 	})
 }
 
-func AddContentTool[In, Out any](s *Server, spec ToolSpec, handler func(context.Context, In) (*sdkmcp.CallToolResult, Out, error)) {
+func AddContentTool[In, Out any](s *Server, spec ToolSpec, handler func(context.Context, In) (*core.ToolResult, Out, error)) {
 	addTool(s, spec, handler)
 }
 
-func addTool[In, Out any](s *Server, spec ToolSpec, handler func(context.Context, In) (*sdkmcp.CallToolResult, Out, error)) {
+func addTool[In, Out any](s *Server, spec ToolSpec, handler func(context.Context, In) (*core.ToolResult, Out, error)) {
 	if spec.Name == "" {
 		panic("empty MCP tool name")
 	}
@@ -190,48 +201,54 @@ func addTool[In, Out any](s *Server, spec ToolSpec, handler func(context.Context
 		}
 		outputSchema = inferred
 	}
-	meta := sdkmcp.Meta{}
-	if strings.TrimSpace(spec.InvokingStatus) != "" {
-		meta["openai/toolInvocation/invoking"] = spec.InvokingStatus
-	}
-	if strings.TrimSpace(spec.InvokedStatus) != "" {
-		meta["openai/toolInvocation/invoked"] = spec.InvokedStatus
-	}
-	tool := &sdkmcp.Tool{
-		Meta:         meta,
-		Name:         spec.Name,
-		Title:        spec.Title,
-		Description:  spec.Description,
-		InputSchema:  inputSchema,
-		OutputSchema: outputSchema,
-		Annotations: &sdkmcp.ToolAnnotations{
-			Title:           spec.Title,
-			ReadOnlyHint:    spec.ReadOnly,
-			DestructiveHint: &destructive,
-			IdempotentHint:  spec.Idempotent,
-			OpenWorldHint:   &openWorld,
+	tool := &core.ToolDef{
+		Name: spec.Name, Title: spec.Title, Description: spec.Description,
+		InputSchema: inputSchema, OutputSchema: outputSchema,
+		Annotations: map[string]any{
+			"title": spec.Title, "readOnlyHint": spec.ReadOnly,
+			"destructiveHint": destructive, "idempotentHint": spec.Idempotent, "openWorldHint": openWorld,
 		},
 	}
-
-	sdkmcp.AddTool(s.sdk, tool, func(ctx context.Context, req *sdkmcp.CallToolRequest, input In) (*sdkmcp.CallToolResult, ToolResponse[Out], error) {
-		ctx = withCallRequest(ctx, req)
-		if strings.TrimSpace(spec.InvokingStatus) != "" {
-			_ = ReportProgress(ctx, spec.InvokingStatus, 0, 1)
+	s.sdk.RegisterTool(*tool, func(ctx core.ToolContext, req core.ToolRequest) (core.ToolResponse, error) {
+		var input In
+		args := req.Arguments
+		if len(args) == 0 {
+			args = []byte("{}")
+		}
+		if err := json.Unmarshal(args, &input); err != nil {
+			return core.ToolResult{IsError: true, Content: []core.Content{{Type: "text", Text: actionableToolError(spec.Name, err).Error()}}}, nil
+		}
+		if spec.InvokingStatus != "" {
+			ctx.Progress(0, 1, spec.InvokingStatus)
 		}
 		s.metrics.toolStarted()
 		started := time.Now()
-		var result *sdkmcp.CallToolResult
-		var handlerOutput Out
-		output, err := logToolCall(ctx, s, spec.Name, "mcp", input, -1, func() (Out, error) {
+		var result *core.ToolResult
+		output, err := logToolCall(ctx, s, spec.Name, "mcp", input, len(args), func() (Out, error) {
+			var value Out
 			var err error
-			result, handlerOutput, err = handler(ctx, input)
-			return handlerOutput, err
+			result, value, err = handler(ctx, input)
+			return value, err
 		})
 		s.metrics.toolFinished(spec.Name, time.Since(started), err)
-		if err == nil && strings.TrimSpace(spec.InvokedStatus) != "" {
-			_ = ReportProgress(ctx, spec.InvokedStatus, 1, 1)
+		if err != nil {
+			return core.ToolResult{IsError: true, Content: []core.Content{{Type: "text", Text: actionableToolError(spec.Name, err).Error()}}}, nil
 		}
-		return result, wrapToolResponse(spec, output), actionableToolError(spec.Name, err)
+		if spec.InvokedStatus != "" {
+			ctx.Progress(1, 1, spec.InvokedStatus)
+		}
+		if result == nil {
+			result = &core.ToolResult{}
+		}
+		result.StructuredContent = wrapToolResponse(spec, output)
+		if len(result.Content) == 0 {
+			data, err := json.Marshal(result.StructuredContent)
+			if err != nil {
+				return nil, err
+			}
+			result.Content = []core.Content{{Type: "text", Text: string(data)}}
+		}
+		return *result, nil
 	})
 	s.tools[spec.Name] = tool
 }
@@ -348,14 +365,22 @@ func (s *Server) RunHTTP(ctx context.Context, addr string, handlers ...http.Hand
 	return srv.ListenAndServe()
 }
 
-func (s *Server) HTTPHandler() http.Handler {
+func (s *Server) HTTPHandler(allowedOrigins ...string) http.Handler {
 	s.mu.Lock()
 	s.registrationClosed = true
 	s.mu.Unlock()
-	mcpHandler := sdkmcp.NewStreamableHTTPHandler(
-		func(_ *http.Request) *sdkmcp.Server { return s.sdk },
-		&sdkmcp.StreamableHTTPOptions{Stateless: true, DisableLocalhostProtection: true},
-	)
+	origins := []string{"localhost"}
+	for _, origin := range allowedOrigins {
+		if strings.TrimSpace(origin) != "" {
+			origins = append(origins, origin)
+		}
+	}
+	if s.apiKey != "" {
+		// The outer API-key middleware authenticates all MCP requests.
+		origins = []string{"*"}
+	}
+	mcpHandler := s.sdk.Handler(kit.WithPrefix("/mcp"), kit.WithStreamableHTTP(true), kit.WithSSE(false),
+		kit.WithStateless(true), kit.WithStatelessMode(stateless.ModeDual), kit.WithAllowedOrigins(origins...))
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", s.healthHandler)
 	mux.HandleFunc("/readyz", s.readyHandler)
@@ -373,7 +398,7 @@ func (s *Server) HTTPHandler() http.Handler {
 	return s.observeHTTP(mux)
 }
 
-func (s *Server) SDK() *sdkmcp.Server { return s.sdk }
+func (s *Server) SDK() *kit.Server { return s.sdk }
 
 func (s *Server) requireAPIKey(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

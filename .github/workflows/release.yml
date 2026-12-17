@@ -23,6 +23,15 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: '1.4.5'
+
+      - name: Build embedded dashboard
+        working-directory: web
+        run: bun install --frozen-lockfile && bun run check && bun run build
+
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@v7
         with:

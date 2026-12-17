@@ -354,21 +354,25 @@ type BashInput struct {
 
 type JobInput struct {
 	CWDInput
-	Action         string               `json:"action" jsonschema:"Job action routed from job_status or job_control."`
-	ID             string               `json:"id,omitempty" jsonschema:"Retained process session ID or stable name."`
-	Name           string               `json:"name,omitempty"`
-	Cursor         int64                `json:"cursor,omitempty"`
-	Command        string               `json:"command,omitempty"`
-	Argv           []string             `json:"argv,omitempty"`
-	Environment    map[string]string    `json:"environment,omitempty"`
-	TimeoutSeconds int                  `json:"timeout_seconds,omitempty"`
-	Ready          *proc.ReadyCondition `json:"ready,omitempty"`
-	Restart        string               `json:"restart,omitempty"`
-	For            string               `json:"for,omitempty"`
-	Pattern        string               `json:"pattern,omitempty"`
-	Input          string               `json:"input,omitempty"`
-	CloseAfter     bool                 `json:"close_after,omitempty"`
-	Signal         string               `json:"signal,omitempty"`
+	Action          string               `json:"action" jsonschema:"Job action routed from job_status or job_control."`
+	ID              string               `json:"id,omitempty" jsonschema:"Retained process session ID or stable name."`
+	Name            string               `json:"name,omitempty"`
+	Cursor          int64                `json:"cursor,omitempty"`
+	Command         string               `json:"command,omitempty"`
+	Argv            []string             `json:"argv,omitempty"`
+	Environment     map[string]string    `json:"environment,omitempty"`
+	TimeoutSeconds  int                  `json:"timeout_seconds,omitempty"`
+	Ready           *proc.ReadyCondition `json:"ready,omitempty"`
+	Restart         string               `json:"restart,omitempty"`
+	For             string               `json:"for,omitempty"`
+	Pattern         string               `json:"pattern,omitempty"`
+	Input           string               `json:"input,omitempty"`
+	CloseAfter      bool                 `json:"close_after,omitempty"`
+	Signal          string               `json:"signal,omitempty"`
+	PTY             bool                 `json:"pty,omitempty" jsonschema:"Allocate an interactive pseudo-terminal for a retained job; unrestricted command policy required."`
+	ExpectedSeconds int                  `json:"expected_seconds,omitempty" jsonschema:"Optional user-provided expected job runtime, in seconds, for dashboard estimates."`
+	Rows            int                  `json:"rows,omitempty"`
+	Cols            int                  `json:"cols,omitempty"`
 }
 
 type JobOutput struct {
@@ -1426,6 +1430,7 @@ func (r *Registry) bash(ctx context.Context, input BashInput) (proc.RunResult, e
 	return r.Processes.Run(proc.StartRequest{
 		Command: input.Command, Argv: input.Argv, Environment: input.Environment,
 		TimeoutSeconds: input.TimeoutSeconds, BaseDir: ws.Root,
+		OnFinish: r.MCPServer.JobCompletionCallback(ctx),
 	}, yield)
 }
 
@@ -1442,7 +1447,8 @@ func (r *Registry) job(ctx context.Context, input JobInput) (JobOutput, error) {
 		}
 		started, err := r.Processes.Start(proc.StartRequest{
 			Name: input.Name, Command: input.Command, Argv: input.Argv, Environment: input.Environment,
-			TimeoutSeconds: input.TimeoutSeconds, Ready: input.Ready, Restart: input.Restart, BaseDir: ws.Root,
+			TimeoutSeconds: input.TimeoutSeconds, Ready: input.Ready, Restart: input.Restart, BaseDir: ws.Root, PTY: input.PTY, ExpectedSeconds: input.ExpectedSeconds,
+			OnFinish: r.MCPServer.JobCompletionCallback(ctx),
 		})
 		return JobOutput{Action: "start", Started: &started}, err
 	case "poll":
@@ -1463,6 +1469,14 @@ func (r *Registry) job(ctx context.Context, input JobInput) (JobOutput, error) {
 			return JobOutput{}, err
 		}
 		return JobOutput{Action: "write", Written: len(input.Input), Done: true}, nil
+	case "resize":
+		if err := r.requireBuildMode(ctx, input.CWD, "job_control action=resize"); err != nil {
+			return JobOutput{}, err
+		}
+		if err := r.Processes.Resize(input.ID, input.Rows, input.Cols); err != nil {
+			return JobOutput{}, err
+		}
+		return JobOutput{Action: "resize", Done: true}, nil
 	case "signal":
 		if err := r.requireBuildMode(ctx, input.CWD, "job_control action=signal"); err != nil {
 			return JobOutput{}, err
